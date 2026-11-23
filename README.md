@@ -68,7 +68,7 @@ Finally, open `claude` **in the data folder** and type `/sec`.
 | Option | Meaning |
 |---|---|
 | `--data DIR` | data folder (default: the parent of this repo) |
-| `--demo` | synthetic data and example values, no questions; leaves `~/.config/sec/path` alone. Default folder: `$TMPDIR/sec-demo` |
+| `--demo` | synthetic data and example values, no questions. Writes `~/.config/sec/path` only if it does not exist yet. Default folder: `$TMPDIR/sec-demo` |
 | `--check` | only verify config, hooks, skill link, lock, remotes and pointer; exit 1 if anything differs; writes nothing |
 | `--update` | after a `git pull` or after moving the repo, see [Updating](#updating) |
 | `--yes` | answer yes to confirmations (needed when there is no terminal) |
@@ -77,6 +77,12 @@ Finally, open `claude` **in the data folder** and type `/sec`.
 | `--name`, `--slack-user`, `--dm-channel`, `--language`, `--timezone`, `--prefix`, `--doc-id`, `--partner KEY:DISPLAY[:ROLE]` | answer the questions without being asked |
 
 To try everything with fake data first: `install.sh --demo --data /tmp/sec-demo`, then open `claude` in `/tmp/sec-demo`.
+
+A Claude session finds the data folder through `~/.config/sec/path`. A demo never replaces that file if it already points to your real folder. In that case the installer prints a line to run first, and you open `claude` in the same terminal:
+
+```sh
+export SEC_DATA_DIR=/tmp/sec-demo
+```
 
 ## Using it
 

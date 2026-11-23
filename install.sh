@@ -7,8 +7,9 @@
 # overwrites data files, never adds a git remote and never pushes.
 #
 #   --data DIR          data folder (default: the parent of this repo)
-#   --demo              synthetic data and example values, no questions, and the
-#                       pointer file ~/.config/sec/path is left alone
+#   --demo              synthetic data and example values, no questions. Writes
+#                       ~/.config/sec/path only if it does not exist yet; otherwise it leaves it
+#                       alone and prints the `export SEC_DATA_DIR=...` line to use
 #   --update            after a `git pull` or after moving the repo: redo the hook links, the skill
 #                       link and the lock, and upgrade the data format (preview + confirmation).
 #                       Never changes any data file otherwise.
@@ -188,7 +189,11 @@ setup_venv() {
     "$PY" -m venv "$REPO/.venv"
   fi
   if ! "$REPO/.venv/bin/python" -c 'import pytest' 2>/dev/null; then
-    "$REPO/.venv/bin/python" -m pip install -q pytest
+    "$REPO/.venv/bin/python" -m pip install -q pytest || {
+      say "não foi possível instalar o pytest (sem rede?). Nada foi gravado nos dados; rode de novo online ou use --skip-venv." \
+          "could not install pytest (offline?). Nothing was written to the data; run again online or use --skip-venv."
+      exit 1
+    }
   fi
   if [ "$SKIP_TESTS" = 0 ]; then
     say "rodando os testes..." "running the tests..."
@@ -209,6 +214,7 @@ setup_config() {
       die "--demo precisa de uma pasta de dados vazia ou nova" "--demo needs an empty or new data folder"
     fi
     cp -R "$REPO/tests/fixtures/data/." "$DATA/"
+    DEMO_SEEDED=1
     say "dados de demonstração copiados (sintéticos)" "demo data copied (synthetic)"
     LANG_SEC=$(config_language)
     return 0
@@ -240,8 +246,16 @@ setup_config() {
 }
 
 write_pointer() {
-  [ "$DEMO" = 0 ] || return 0
   local ptr=$HOME/.config/sec/path
+  if [ "$DEMO" = 1 ]; then
+    # A demo never takes over a pointer that already exists.
+    if [ -s "$ptr" ] && [ "$(cat "$ptr")" != "$DATA" ]; then
+      say "~/.config/sec/path já aponta para outra pasta e foi mantido. Para usar a demo, rode antes de abrir o claude:" \
+          "~/.config/sec/path already points to another folder and was left alone. To use the demo, run before opening claude:"
+      printf '  export SEC_DATA_DIR=%q\n' "$DATA"
+      return 0
+    fi
+  fi
   if [ -f "$ptr" ] && [ "$(cat "$ptr")" = "$DATA" ]; then return 0; fi
   if [ -s "$ptr" ] && ! confirm "~/.config/sec/path aponta para outra pasta ($(cat "$ptr")). Trocar para $DATA?" \
                                   "~/.config/sec/path points to another folder ($(cat "$ptr")). Switch it to $DATA?"; then
@@ -304,7 +318,8 @@ setup_data() {
   fi
   changed=$(ensure_gitignore)
   local pend_before=0
-  [ -f "$DATA/$(sec_path pending)" ] && pend_before=1
+  # files just seeded by --demo count as new, so the end-to-end test runs
+  if [ "${DEMO_SEEDED:-0}" = 0 ] && [ -f "$DATA/$(sec_path pending)" ]; then pend_before=1; fi
   created=$(secd scaffold | "$PY" -c 'import json, sys; print("\n".join(json.load(sys.stdin)["created"]))')
   if [ "$fresh" = 1 ] || ! gitd rev-parse --verify -q HEAD >/dev/null; then
     gitd add -A
@@ -551,6 +566,7 @@ mkdir -p "$DATA"
 DATA=$(cd "$DATA" && pwd -P)
 PEND_EXISTED=0
 ADOPTED=0
+DEMO_SEEDED=0
 setup_code_repo
 setup_venv
 setup_config
