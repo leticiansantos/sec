@@ -64,9 +64,9 @@ def _cmd_counts(args) -> int:
 `ctx` below is a `seclib.Context(data_dir: Path, config: dict, source: str)`, and `ctx.path(key)` gives the absolute path of a `[paths]` key.
 
 ### 3.1 `config.py` (platform-dev, T4) — A1, A2
-- `resolve_data_dir(override: str | None = None) -> tuple[Path, str]`: order `--data` → `SEC_DATA_DIR` → `CLAUDE_PROJECT_DIR` → `~/.config/sec/path`. The first that exists **and** contains `sec.toml` wins. The second value names the rule. None found → `SecError("data-dir-not-found")`.
+- `resolve_data_dir(override: str | None = None) -> tuple[Path, str]`: order `--data` → `SEC_DATA_DIR` → `CLAUDE_PROJECT_DIR` → `~/.config/sec/path`. The first that exists **and** contains `sec.toml` wins. The second value names the rule. An explicit `--data` never falls through: if it is wrong, that is an error. None found → `SecError("data-dir-not-found")`.
 - Refuses a data dir that is inside the code repo (`<repo>/…`, where repo = the dir that holds `skill/`): `SecError("data-dir-inside-repo")` (A3, R2).
-- `load_config(data_dir: Path) -> dict`: `tomllib` + defaults (§4.4) + validation. Invalid → `SecError("config-invalid", details={"problems": [...]})`.
+- `load_config(data_dir: Path) -> dict`: `tomllib` + defaults (§4.4) + validation. Unknown keys are errors (schema is pinned), so fixtures use only the §4.4 keys. Invalid → `SecError("config-invalid", details={"problems": [...]})`.
 - `validate(cfg: dict) -> list[str]`: problem list, empty = valid.
 - `load_context(override) -> Context`: what `seclib.load_context` calls.
 - CLI: `where` → `{"data_dir", "source", "config_path", "repo_dir", "lock": {"status": "ok"|"missing"|"diverged", "path"}}` (the lock check is a stub until T6; then it compares with the template) · `config check` → `{"ok": bool, "problems": [...]}`, exit 1 if problems.
