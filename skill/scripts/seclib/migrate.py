@@ -21,6 +21,7 @@ SEED_NAME = "links-seed.txt"
 NO_ACCOUNT = "—"
 _LEGACY = re.compile(r"^(?:- \[( |x)\] |- )(\S.*)$")
 _STRUCK = re.compile(r"^~~(.+)~~$")
+_TAG = re.compile(r"^(feito \d{4}-\d{2}-\d{2}|par #\d+|fonte .*)$")
 _NOID = re.compile(r"^- \[( |x)\] (\d{4}-\d{2}-\d{2} \([^)]*\) \| .*)$")
 DONE = "done"
 _CONTROL = P._CONTROL
@@ -67,7 +68,17 @@ def _from_pipe_form(body):
     return m.groups() if m else None
 
 
-def _convert(text, sections, today):
+def _fill_context(rest):
+    """``<date> (<o>) | acct | what`` (no context) -> add the em dash context."""
+    head, _, fields = rest.partition(" | ")
+    parts = fields.split(" | ")
+    if len(parts) == 2 or (len(parts) > 2 and _TAG.match(parts[2])):
+        parts.insert(2, P.NO_CONTEXT)
+    return head + " | " + " | ".join(parts)
+
+
+def _convert(text, sections, today, legacy_date=None, legacy_origin=None):
+    own_date, own_origin = legacy_date or today, legacy_origin or "A"
     lines = text.splitlines(keepends=True)
     next_id = P.Doc.parse(text, sections).next_id()
     owner = sub = None
@@ -99,14 +110,14 @@ def _convert(text, sections, today):
         noid = _NOID.match(inner)
         if noid:  # canonical fields, only the id is missing
             box, rest = noid.groups()
-            cand = f"- [{box}] #{next_id} {rest}"
+            cand = f"- [{box}] #{next_id} {_fill_context(rest)}"
             item = P._parse_item(cand)
             if not isinstance(item, P.Item):
                 skipped += 1
                 continue
             new_line = cand
             if (in_done or struck or box == "x") and not item.done_date:
-                item.done, item.done_date = True, today
+                item.done, item.done_date = True, own_date
                 new_line = item.format()  # re-render so the fields keep the canonical order
             lines[n] = (f"~~{new_line}~~" if struck else new_line) + end
             next_id += 1
@@ -122,8 +133,8 @@ def _convert(text, sections, today):
         if " | " in what or "\r" in what or _CONTROL.search(what):
             skipped += 1
             continue
-        item = P.Item(next_id, done, today, "A", sub or NO_ACCOUNT, what, "",
-                      done_date=today if done else None, owner=owner)
+        item = P.Item(next_id, done, own_date, own_origin, sub or NO_ACCOUNT, what, "",
+                      done_date=own_date if done else None, owner=owner)
         lines[n] = item.format() + end
         next_id += 1
         converted += 1
@@ -160,20 +171,25 @@ def _link(text, sections, pairs):
     return doc.render()
 
 
+def _split_problem(text):
+    m = re.match(r"line (\d+): (.*)", text)
+    return (int(m.group(1)), m.group(2)) if m else (None, text)
+
+
 def _expected_titles(sections):
     out = ["Minhas.../Mine...", "Concluídas.../Done..."]
     out += [f"Do {d}.../From {d}..." for _, d in sections.partners]
     return out
 
 
-def migrate_text(text, cfg, today, pairs=()):
+def migrate_text(text, cfg, today, pairs=(), legacy_date=None, legacy_origin=None):
     """Return (new_text, info). Pure function; the CLI does the I/O.
 
     Raises ``migrate-no-items`` (exit 1) when the file has list lines but no
     item can be recognised, so an unreadable file is never a silent no-op.
     """
     sections = P.Sections.from_config(cfg)
-    new, converted, skipped, headings = _convert(text, sections, today)
+    new, converted, skipped, headings = _convert(text, sections, today, legacy_date, legacy_origin)
     doc = P.Doc.parse(new, sections)
     if not doc.items and any(l.startswith("- ") for l in new.splitlines()):
         found = [h.group(2) for h in (P._HEAD.match(l) for l in new.splitlines())
@@ -186,6 +202,11 @@ def migrate_text(text, cfg, today, pairs=()):
     if pairs:
         new = _link(new, sections, pairs)
         doc = P.Doc.parse(new, sections)
+    problems = doc.check() if new != text else []
+    if problems:  # never hand back (or write) a file that `check` would reject
+        raise SecError("migrate-check-failed", "the migrated file would not pass check; nothing written",
+                       exit_code=EXIT_FINDINGS,
+                       problems=[dict(zip(("line", "problem"), _split_problem(q))) for q in problems])
     return new, {"converted": converted, "skipped": skipped, "headings": headings,
                  "counts": doc.counts()}
 
@@ -203,7 +224,8 @@ def _cmd_migrate(args) -> int:
     pairs = read_seed(seed) if seed.is_file() else []
     old = P.read_exact(path)
     today = P._date(args.date) if args.date else P._today(ctx.config)
-    new, info = migrate_text(old, ctx.config, today, pairs)
+    legacy_date = P._date(args.legacy_date) if args.legacy_date else None
+    new, info = migrate_text(old, ctx.config, today, pairs, legacy_date, args.legacy_origin)
     diff = "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
                                         "a/" + path.name, "b/" + path.name))
     changed = new != old
@@ -221,4 +243,8 @@ def register(subparsers) -> None:
     p.add_argument("--seed", metavar="FILE", help=f"pairs file (default <data>/{SEED_NAME})")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--date", help="date for converted items (default: today)")
+    p.add_argument("--legacy-date", metavar="YYYY-MM-DD",
+                   help="date for items that carry none of their own (default: --date)")
+    p.add_argument("--legacy-origin", choices=["A", "D", "S", "P"],
+                   help="origin for items that carry none of their own (default: A)")
     p.set_defaults(func=_cmd_migrate)
