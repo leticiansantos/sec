@@ -1,0 +1,341 @@
+"""Data-folder resolution and ``sec.toml`` loading (CONTRACTS.md §3.1, §4.4).
+
+Fail closed: anything missing, unreadable or invalid raises ``SecError``.
+Problem messages name the offending *key*, never its value, so a config
+with personal data cannot leak through an error message.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import tomllib
+import zoneinfo
+from pathlib import Path
+from typing import Any
+
+from . import EXIT_FINDINGS, Context, SecError, emit
+
+SCHEMA = 1
+CONFIG_NAME = "sec.toml"
+POINTER_FILE = Path(".config") / "sec" / "path"
+
+# The code repo is the directory that holds ``skill/`` (this file is
+# <repo>/skill/scripts/seclib/config.py). Resolved so a symlinked skill
+# folder still points at the real repo.
+REPO_DIR = Path(__file__).resolve().parents[3]
+
+DEFAULTS: dict[str, Any] = {
+    "user": {"timezone": "America/Sao_Paulo", "language": "pt-BR"},
+    "slack": {"prefix": "sec", "history_limit": 20},
+    "partners": [],
+    "pending_doc": {"google_doc_id": ""},
+    "paths": {
+        "pending": "pendencias.md",
+        "accounts": "knowledge/accounts.md",
+        "clients": "knowledge/clients",
+        "assets": "knowledge/clients/assets",
+        "state": "state",
+    },
+    "screenshots": {"dirs": ["~/Desktop", "~/Downloads"], "max_age_minutes": 30},
+}
+PARTNER_DEFAULTS = {"role": ""}
+
+_KNOWN = {
+    "schema": None,
+    "user": {"name", "slack_user", "timezone", "language"},
+    "slack": {"self_dm_channel", "prefix", "history_limit"},
+    "partners": {"key", "display", "role"},
+    "pending_doc": {"google_doc_id"},
+    "paths": set(DEFAULTS["paths"]),
+    "screenshots": {"dirs", "max_age_minutes"},
+}
+_SLACK_USER = re.compile(r"^U[A-Z0-9]{8,11}$")
+_SLACK_DM = re.compile(r"^D[A-Z0-9]{8,11}$")
+_PARTNER_KEY = re.compile(r"^[a-z0-9_-]+$")
+
+
+# --------------------------------------------------------------- resolution
+
+def _is_inside(path: Path, parent: Path) -> bool:
+    try:
+        path.resolve().relative_to(parent.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def _candidates(override: str | None) -> list[tuple[str, str]]:
+    if override:
+        return [("--data", override)]
+    out: list[tuple[str, str]] = []
+    for name in ("SEC_DATA_DIR", "CLAUDE_PROJECT_DIR"):
+        if os.environ.get(name):
+            out.append((name, os.environ[name]))
+    pointer = Path.home() / POINTER_FILE
+    try:
+        text = pointer.read_text(encoding="utf-8").strip()
+    except OSError:
+        text = ""
+    if text:
+        out.append(("~/.config/sec/path", text))
+    return out
+
+
+def resolve_data_dir(override: str | None = None) -> tuple[Path, str]:
+    """Order: --data, SEC_DATA_DIR, CLAUDE_PROJECT_DIR, ~/.config/sec/path.
+
+    The first candidate that is a directory holding ``sec.toml`` wins. An
+    explicit ``--data`` never falls through to the other rules: if it is
+    wrong, that is an error (fail closed, no silent switch of data folder).
+    """
+    tried: list[str] = []
+    for source, raw in _candidates(override):
+        path = Path(os.path.expanduser(raw))
+        tried.append(source)
+        if path.is_dir() and (path / CONFIG_NAME).is_file():
+            if _is_inside(path, REPO_DIR):
+                raise SecError(
+                    "data-dir-inside-repo",
+                    "the data folder must live outside the code repository",
+                    source=source,
+                )
+            return path.resolve(), source
+    raise SecError(
+        "data-dir-not-found",
+        f"no data folder with {CONFIG_NAME} found",
+        tried=tried or ["(no rule had a value)"],
+    )
+
+
+# ------------------------------------------------------------ load/validate
+
+def apply_defaults(raw: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of ``raw`` with every optional key filled in.
+
+    Tolerant of wrong shapes (they are left alone for ``validate`` to report).
+    """
+    cfg = copy.deepcopy(raw)
+    for section, defaults in DEFAULTS.items():
+        if section == "partners":
+            if isinstance(cfg.get("partners"), list):
+                cfg["partners"] = [
+                    {**PARTNER_DEFAULTS, **p} if isinstance(p, dict) else p
+                    for p in cfg["partners"]
+                ]
+            else:
+                cfg.setdefault("partners", [])
+            continue
+        table = cfg.setdefault(section, {})
+        if isinstance(table, dict):
+            for key, value in defaults.items():
+                table.setdefault(key, copy.deepcopy(value))
+    shots = cfg.get("screenshots")
+    if isinstance(shots, dict) and isinstance(shots.get("dirs"), list):
+        shots["dirs"] = [
+            os.path.expanduser(d) if isinstance(d, str) else d for d in shots["dirs"]
+        ]
+    return cfg
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _nonempty_str(value: Any) -> bool:
+    return isinstance(value, str) and value.strip() != ""
+
+
+def _safe_relative(value: Any) -> bool:
+    if not _nonempty_str(value):
+        return False
+    p = Path(value)
+    return not p.is_absolute() and ".." not in p.parts and not value.startswith("~")
+
+
+def validate(cfg: dict[str, Any]) -> list[str]:
+    """Problems found in a config with defaults applied. Empty means valid.
+
+    Messages name keys only, never values.
+    """
+    problems: list[str] = []
+
+    def table(name: str) -> dict[str, Any]:
+        value = cfg.get(name)
+        if not isinstance(value, dict):
+            problems.append(f"{name}: must be a table")
+            return {}
+        return value
+
+    for key in cfg:
+        if key not in _KNOWN:
+            problems.append(f"{key}: unknown key")
+    if not _is_int(cfg.get("schema")):
+        problems.append("schema: required integer")
+    elif cfg["schema"] != SCHEMA:
+        problems.append(f"schema: must be {SCHEMA} for this tool version")
+
+    user = table("user")
+    _unknown(problems, "user", user)
+    if not _nonempty_str(user.get("name")):
+        problems.append("user.name: required non-empty string")
+    if not (isinstance(user.get("slack_user"), str) and _SLACK_USER.match(user["slack_user"])):
+        problems.append("user.slack_user: required, format U + 8-11 uppercase letters/digits")
+    tz = user.get("timezone")
+    try:
+        if not _nonempty_str(tz):
+            raise ValueError
+        zoneinfo.ZoneInfo(tz)
+    except (ValueError, zoneinfo.ZoneInfoNotFoundError, OSError):
+        problems.append("user.timezone: not a valid IANA time zone name")
+    if user.get("language") not in ("pt-BR", "en"):
+        problems.append("user.language: must be 'pt-BR' or 'en'")
+
+    slack = table("slack")
+    _unknown(problems, "slack", slack)
+    if not (isinstance(slack.get("self_dm_channel"), str)
+            and _SLACK_DM.match(slack["self_dm_channel"])):
+        problems.append("slack.self_dm_channel: required, format D + 8-11 uppercase letters/digits")
+    prefix = slack.get("prefix")
+    if not _nonempty_str(prefix) or re.search(r"\s", prefix):
+        problems.append("slack.prefix: must be non-empty without whitespace")
+    limit = slack.get("history_limit")
+    if not _is_int(limit) or not 1 <= limit <= 200:
+        problems.append("slack.history_limit: integer between 1 and 200")
+
+    partners = cfg.get("partners")
+    if not isinstance(partners, list):
+        problems.append("partners: must be an array of tables")
+    else:
+        seen: set[str] = set()
+        for i, p in enumerate(partners):
+            where = f"partners[{i}]"
+            if not isinstance(p, dict):
+                problems.append(f"{where}: must be a table")
+                continue
+            _unknown(problems, where, p)
+            key = p.get("key")
+            if not (isinstance(key, str) and _PARTNER_KEY.match(key)):
+                problems.append(f"{where}.key: required, lowercase letters, digits, '_' or '-'")
+            elif key in seen:
+                problems.append(f"{where}.key: duplicated")
+            else:
+                seen.add(key)
+            if not _nonempty_str(p.get("display")):
+                problems.append(f"{where}.display: required non-empty string")
+            if not isinstance(p.get("role"), str):
+                problems.append(f"{where}.role: must be a string")
+
+    doc = table("pending_doc")
+    _unknown(problems, "pending_doc", doc)
+    if not isinstance(doc.get("google_doc_id"), str):
+        problems.append("pending_doc.google_doc_id: must be a string")
+
+    paths = table("paths")
+    _unknown(problems, "paths", paths)
+    for key in DEFAULTS["paths"]:
+        if not _safe_relative(paths.get(key)):
+            problems.append(f"paths.{key}: must be a relative path without '..'")
+
+    shots = table("screenshots")
+    _unknown(problems, "screenshots", shots)
+    dirs = shots.get("dirs")
+    if not isinstance(dirs, list) or not all(_nonempty_str(d) for d in dirs):
+        problems.append("screenshots.dirs: must be a list of non-empty strings")
+    age = shots.get("max_age_minutes")
+    if not _is_int(age) or age <= 0:
+        problems.append("screenshots.max_age_minutes: integer greater than 0")
+    return problems
+
+
+def _unknown(problems: list[str], name: str, table: dict[str, Any]) -> None:
+    known = _KNOWN.get(name.split("[")[0])
+    if isinstance(known, set):
+        for key in table:
+            if key not in known:
+                problems.append(f"{name}.{key}: unknown key")
+
+
+def _read(data_dir: Path) -> tuple[dict[str, Any], list[str]]:
+    path = data_dir / CONFIG_NAME
+    try:
+        with path.open("rb") as fh:
+            raw = tomllib.load(fh)
+    except FileNotFoundError:
+        return {}, [f"{CONFIG_NAME}: not found"]
+    except tomllib.TOMLDecodeError as exc:
+        return {}, [f"{CONFIG_NAME}: invalid TOML ({exc})"]
+    except OSError:
+        return {}, [f"{CONFIG_NAME}: cannot be read"]
+    cfg = apply_defaults(raw)
+    return cfg, validate(cfg)
+
+
+def load_config(data_dir: Path) -> dict[str, Any]:
+    cfg, problems = _read(Path(data_dir))
+    if problems:
+        raise SecError("config-invalid", f"{CONFIG_NAME} has problems",
+                       problems=problems)
+    return cfg
+
+
+def load_context(override: str | None = None) -> Context:
+    data_dir, source = resolve_data_dir(override)
+    return Context(data_dir=data_dir, config=load_config(data_dir), source=source)
+
+
+# --------------------------------------------------------------------- CLI
+
+def _git_root(path: Path) -> Path | None:
+    for candidate in (path, *path.resolve().parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def lock_status(data_dir: Path) -> dict[str, str]:
+    """Light check of the data-folder lock (``.claude/settings.local.json`` at
+    the data git root). ``ok`` needs a deny list and a PreToolUse hook that
+    names ``slack_guard``. Full comparison with the template comes with T6.
+    """
+    root = _git_root(data_dir) or data_dir
+    path = root / ".claude" / "settings.local.json"
+    if not path.is_file():
+        return {"status": "missing", "path": str(path)}
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8"))
+        deny = settings["permissions"]["deny"]
+        hooks = settings["hooks"]["PreToolUse"]
+        ok = bool(deny) and "slack_guard" in json.dumps(hooks)
+    except (OSError, ValueError, KeyError, TypeError):
+        ok = False
+    return {"status": "ok" if ok else "diverged", "path": str(path)}
+
+
+def _cmd_where(args) -> int:
+    data_dir, source = resolve_data_dir(args.data)
+    emit({
+        "data_dir": str(data_dir),
+        "source": source,
+        "config_path": str(data_dir / CONFIG_NAME),
+        "repo_dir": str(REPO_DIR),
+        "lock": lock_status(data_dir),
+    })
+    return 0
+
+
+def _cmd_config_check(args) -> int:
+    data_dir, _ = resolve_data_dir(args.data)
+    _, problems = _read(data_dir)
+    emit({"ok": not problems, "problems": problems})
+    return EXIT_FINDINGS if problems else 0
+
+
+def register(subparsers) -> None:
+    where = subparsers.add_parser("where", help="show the resolved data folder and lock status")
+    where.set_defaults(func=_cmd_where)
+    cfg = subparsers.add_parser("config", help="configuration commands")
+    sub = cfg.add_subparsers(dest="config_command", required=True)
+    check = sub.add_parser("check", help="validate sec.toml")
+    check.set_defaults(func=_cmd_config_check)

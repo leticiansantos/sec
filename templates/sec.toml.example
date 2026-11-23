@@ -1,0 +1,34 @@
+# sec.toml (schema 1). Copy to the root of your data folder and edit.
+# Values below are synthetic examples.
+schema = 1
+
+[user]
+name = "Ana Exemplo"
+slack_user = "UEXAMPLE01"        # your Slack member ID
+timezone = "America/Sao_Paulo"   # optional
+language = "pt-BR"               # "pt-BR" or "en"
+
+[slack]
+self_dm_channel = "DEXAMPLE01"   # your DM with yourself
+prefix = "sec"                   # messages like "sec: do X" are imported
+history_limit = 20               # 1-200
+
+# One block per person whose items you only track. Zero blocks is fine.
+[[partners]]
+key = "parceiro"                 # lowercase, unique
+display = "Fulano de Tal"
+role = "Account executive"
+
+[pending_doc]
+google_doc_id = ""               # empty = Google Doc import disabled
+
+[paths]                          # relative to the data folder, no ".."
+pending = "pendencias.md"
+accounts = "knowledge/accounts.md"
+clients = "knowledge/clients"
+assets = "knowledge/clients/assets"
+state = "state"
+
+[screenshots]
+dirs = ["~/Desktop", "~/Downloads"]
+max_age_minutes = 30
