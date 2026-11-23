@@ -92,6 +92,7 @@ def _load():
         ctx = config.load_context(None)
     except SecError as err:
         if err.code == "data-dir-not-found":
+            print(leak.NO_DATA_WARNING, file=sys.stderr)
             return [], "pt-BR"
         raise
     return leak.personal_patterns(ctx), ctx.config["user"]["language"]

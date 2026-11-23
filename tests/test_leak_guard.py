@@ -61,7 +61,10 @@ def test_path_allow_list(path, ok):
 
 
 def test_scan_blob_path_rule():
-    assert rules(leak.scan_blob("notes.md", b"hello")) == ["path-not-allowed"]
+    f = leak.scan_blob("notes.md", b"hello")
+    assert rules(f) == ["path-not-allowed"] and "notes" not in f[0]["path"]
+    f = leak.scan_blob("knowledge/clients/x.md", b"hello")
+    assert f[0]["path"] == "knowledge/***"
     assert leak.scan_blob("docs/notes.md", b"hello") == []
 
 
@@ -93,8 +96,12 @@ def test_slack_ids():
 
 def test_emails():
     assert rules(leak.scan_text("docs/a.md", f"mail {EMAIL}")) == ["email"]
-    for ok in ("ana@example.com", "ana@sub.example.org", "git@github.com:x/y.git"):
+    for ok in ("ana@example.com", "ana@example.org", "git@github.com:x/y.git"):
         assert leak.scan_text("docs/a.md", ok) == [], ok
+
+
+def test_email_subdomains_of_example_are_not_exempt():
+    assert rules(leak.scan_text("docs/a.md", "ana@" + "sub." + "example.com")) == ["email"]
 
 
 def test_doc_ids():
@@ -150,7 +157,7 @@ def test_personal_in_path_and_masked(tmp_path):
     p = leak.personal_patterns(ctx)
     f = leak.scan_blob(f"docs/{CLIENT.lower()}.md", b"x", p)
     assert rules(f) == ["personal-value"]
-    assert CLIENT.lower() not in f[0]["excerpt"]
+    assert CLIENT.lower() not in json.dumps(f)          # the path itself is masked
 
 
 def test_license_copyright_line_exempt(tmp_path):
@@ -280,7 +287,7 @@ def test_cli_leakcheck_uses_data_folder_at_run_time(make_git_repo, run_sec, tmp_
 def test_cli_broken_data_folder_fails_closed(make_git_repo, run_sec, tmp_path):
     bad = tmp_path / "bad"
     bad.mkdir()
-    (bad / "sec.toml").write_text("schema = 9\n")
+    (bad / "sec.toml").write_text("schema = 1\n")
     repo = make_git_repo()
     r = run_sec("--data", str(bad), "leakcheck", "--repo", str(repo.path))
     assert r.returncode == 2 and "config-invalid" in r.stderr
@@ -334,7 +341,7 @@ def test_pre_commit_uses_personal_values_from_data(hooked, tmp_path, monkeypatch
 def test_pre_commit_fails_closed_on_broken_config(hooked, tmp_path, monkeypatch):
     bad = tmp_path / "bad"
     bad.mkdir()
-    (bad / "sec.toml").write_text("schema = 9\n")
+    (bad / "sec.toml").write_text("schema = 1\n")
     monkeypatch.setenv("SEC_DATA_DIR", str(bad))
     hooked.write("docs/a.md", "fine\n")
     r = commit(hooked)
@@ -477,3 +484,115 @@ def test_push_delete_needs_allow_but_scans_nothing(pushable, monkeypatch):
     monkeypatch.setenv("SEC_ALLOW_PUSH", "1")
     repo.git("push", "-q", "origin", "main:extra")
     assert repo.git("push", "-q", "origin", ":extra", check=False).returncode == 0
+
+
+# ----------------------------------------------- history parsing (review fixes)
+
+def test_history_control_byte_in_line_does_not_truncate(make_git_repo):
+    repo = make_git_repo()
+    repo.write("docs/a.md", f"a\x01b\x02c\nmail {EMAIL}\n")
+    repo.commit_all("add")
+    f = leak.scan_history(repo.path, [])
+    assert rules(f) == ["email"] and f[0]["line"] == 2
+
+
+def test_history_quoted_path_is_scanned(make_git_repo):
+    repo = make_git_repo()
+    repo.write("docs/a\tb.md", f"mail {EMAIL}\n")
+    repo.write('docs/q"uote.md', f"mail {EMAIL}\n")
+    repo.commit_all("add")
+    f = leak.scan_history(repo.path, [])
+    assert [x["rule"] for x in f] == ["email", "email"]
+    assert {x["path"].split(":", 1)[1] for x in f} == {"docs/a\tb.md", 'docs/q"uote.md'}
+
+
+def test_history_unparseable_header_is_a_finding():
+    patch = 'diff --git "a/x" b/y\n@@ -0,0 +1 @@\n+fine\n'
+    assert rules(leak._scan_patch("abc1234", patch, None)) == ["unparseable-diff"]
+
+
+def test_history_added_line_that_looks_like_a_header(make_git_repo):
+    repo = make_git_repo()
+    repo.write("docs/a.md", f"keep\n++ mail {EMAIL}\n")      # becomes "+++ mail ..." in -U0
+    repo.commit_all("add")
+    assert rules(leak.scan_history(repo.path, [])) == ["email"]
+    repo.write("docs/a.md", f"keep\n++ mail {EMAIL}\n-- x\n")
+    repo.commit_all("more")
+    assert rules(leak.scan_history(repo.path, [])) == ["email"]
+
+
+def test_history_merge_resolution_is_scanned(make_git_repo):
+    repo = make_git_repo()
+    repo.write("docs/a.md", "base\n")
+    repo.commit_all("base")
+    repo.git("checkout", "-q", "-b", "side")
+    repo.write("docs/a.md", "side\n")
+    repo.commit_all("side")
+    repo.git("checkout", "-q", "main")
+    repo.write("docs/a.md", "main\n")
+    repo.commit_all("main")
+    repo.git("merge", "-q", "side", check=False)
+    repo.write("docs/a.md", f"merged {EMAIL}\n")
+    repo.commit_all("merge")
+    assert "email" in rules(leak.scan_history(repo.path, []))
+
+
+def test_history_symlink_and_staged_symlink(make_git_repo, tmp_path):
+    repo = make_git_repo()
+    os.symlink("/etc/hosts", repo.path / "docs-link")
+    repo.git("add", "-A")
+    assert rules(leak.scan_paths(repo.path, leak.staged_files(repo.path), [], staged=True)) \
+        == ["not-a-regular-file"]
+    repo.git("commit", "-q", "-m", "link")
+    assert "not-a-regular-file" in rules(leak.scan_history(repo.path, []))
+
+
+def test_staged_type_change_is_scanned(make_git_repo):
+    repo = make_git_repo()
+    repo.write("docs/a.md", "x\n")
+    repo.commit_all("a")
+    (repo.path / "docs" / "a.md").unlink()
+    os.symlink("/etc/hosts", repo.path / "docs" / "a.md")
+    repo.git("add", "-A")
+    assert leak.staged_files(repo.path) == ["docs/a.md"]
+    assert rules(leak.scan_paths(repo.path, ["docs/a.md"], [], staged=True)) == ["not-a-regular-file"]
+
+
+def test_unreadable_personal_source_fails(tmp_path):
+    data = personal_data(tmp_path)
+    ctx = config.load_context(str(data))
+    acc = data / "knowledge" / "accounts.md"
+    acc.chmod(0)
+    try:
+        if os.access(acc, os.R_OK):
+            pytest.skip("running as a user that can read anything")
+        with pytest.raises(leak.SecError) as e:
+            leak.personal_patterns(ctx)
+        assert e.value.code == "personal-source-unreadable" and e.value.exit_code == 1
+    finally:
+        acc.chmod(0o644)
+    acc.unlink()                       # a missing file is fine
+    assert leak.personal_patterns(ctx)
+
+
+def test_missing_data_folder_warns_once_and_passes(make_git_repo, run_sec):
+    repo = make_git_repo()
+    repo.write("docs/a.md", "fine\n")
+    r = run_sec("leakcheck", "--repo", str(repo.path))
+    assert r.returncode == 0
+    assert len([ln for ln in r.stderr.splitlines() if ln.strip()]) == 1
+    assert "personal" in r.stderr
+
+
+def test_hook_warns_without_data_folder(hooked):
+    hooked.write("docs/a.md", "fine\n")
+    r = commit(hooked)
+    assert r.returncode == 0 and "personal" in r.stderr
+
+
+def test_very_long_lines_scan_fast():
+    import time
+    start = time.monotonic()
+    leak.scan_blob("docs/a.md", b"a" * (leak.MAX_BYTES - 10) + b"\n", [PERSON])
+    leak.scan_text("docs/a.md", "a@" * 50_000 + "\n" + "a." * 50_000)
+    assert time.monotonic() - start < 5

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 import unicodedata
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -38,7 +39,7 @@ BINARY_EXTS = IMAGE_EXTS | frozenset({".pdf", ".zip", ".gz", ".tar", ".ico", ".x
 MIN_PERSONAL_LEN = 3
 
 _SLACK_ID = re.compile(r"\b[UDCGWB][A-Z0-9]{8,11}\b")
-_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})")
+_EMAIL = re.compile(r"[A-Za-z0-9._%+-]{1,64}@((?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,24})")
 _DOC_ID = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{40,}(?![A-Za-z0-9_-])")
 _HEX = re.compile(r"^[0-9a-fA-F]+$")
 _EXAMPLE_HOSTS = ("example.com", "example.org")
@@ -46,6 +47,9 @@ _EXAMPLE_HOSTS = ("example.com", "example.org")
 # a demo data folder that uses them must not trip the personal-value rule.
 _SYNTHETIC = frozenset({"ana", "exemplo", "fulano", "parceiro", "acme", "globex", "cliente"})
 _SYNTHETIC_FILLER = frozenset({"de", "tal", "corp", "inc", "ltd", "sa"})
+
+NO_DATA_WARNING = ("sec: pasta de dados não encontrada; regras pessoais não executadas / "
+                   "data folder not found; personal-value rules skipped")
 
 _PLACEHOLDER = re.compile(r"[<>]")
 
@@ -122,6 +126,19 @@ def _client_file_names(text: str) -> list[str]:
     return out
 
 
+def _read_optional(path: Path) -> str | None:
+    """File text, or None when the file does not exist. Any other failure
+    raises: a source that cannot be read must not silently weaken the rules."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SecError("personal-source-unreadable",
+                       f"cannot read {path.name} for the personal-value rules",
+                       exit_code=1, file=path.name) from exc
+
+
 def personal_patterns(ctx) -> list[str]:
     """The person's own values, built from ``ctx`` at call time.
 
@@ -140,17 +157,15 @@ def personal_patterns(ctx) -> list[str]:
             cfg["pending_doc"]["google_doc_id"]]
     for p in cfg["partners"]:
         raw += [p["key"], p["display"], *(t for t in p["display"].split() if len(t) >= 4)]
-    try:
-        raw += _accounts_names(ctx.path("accounts").read_text(encoding="utf-8"))
-    except OSError:
-        pass
+    text = _read_optional(ctx.path("accounts"))
+    if text is not None:
+        raw += _accounts_names(text)
     clients = ctx.path("clients")
     if clients.is_dir():
         for f in sorted(clients.glob("*.md")):
-            try:
-                raw += _client_file_names(f.read_text(encoding="utf-8"))
-            except OSError:
-                continue
+            text = _read_optional(f)
+            if text is not None:
+                raw += _client_file_names(text)
     seen: dict[str, str] = {}
     for value in raw:
         value = value.strip()
@@ -178,61 +193,87 @@ def _personal_regex(personal: list[str]) -> re.Pattern[str] | None:
 
 # ---------------------------------------------------------------- scanning
 
-def _scan_line(path: str, lineno: int, line: str, rx, *, in_fixtures: bool,
+def _display_path(path: str, rx) -> str:
+    """Path as printed in a finding.
+
+    A path can itself be the sensitive value (a file named after a client,
+    or a file that must not exist in the repo), so such paths are masked.
+    """
+    if not path_allowed(path):
+        top, sep, _ = path.partition("/")
+        return f"{top}/***" if sep else mask(path)
+    if rx is not None and rx.search(_fold(path)):
+        return mask(path)
+    return path
+
+
+def _scan_line(label: str, lineno: int, line: str, rx, *, in_fixtures: bool,
                exempt_personal: bool = False) -> list[Finding]:
     out: list[Finding] = []
     for m in _SLACK_ID.finditer(line):
         v = m.group(0)
         if any(c.isdigit() for c in v) and "EXAMPLE" not in v and "TEST" not in v:
-            out.append(_finding(path, lineno, "slack-id", v))
+            out.append(_finding(label, lineno, "slack-id", v))
     for m in _EMAIL.finditer(line):
         host = m.group(1).lower()
-        if m.group(0).lower() == "git@github.com" or host in _EXAMPLE_HOSTS \
-                or host.endswith(tuple("." + h for h in _EXAMPLE_HOSTS)):
+        if m.group(0).lower() == "git@github.com" or host in _EXAMPLE_HOSTS:
             continue
-        out.append(_finding(path, lineno, "email", m.group(0)))
+        out.append(_finding(label, lineno, "email", m.group(0)))
     if not in_fixtures:
         for m in _DOC_ID.finditer(line):
             v = m.group(0)
             if (any(c.isdigit() for c in v) and any(c.isupper() for c in v)
                     and not _HEX.match(v)):
-                out.append(_finding(path, lineno, "gdoc-id", v))
+                out.append(_finding(label, lineno, "gdoc-id", v))
     if rx is not None and not exempt_personal:
-        folded = _fold(line)
-        for m in rx.finditer(folded):
-            out.append(_finding(path, lineno, "personal-value", m.group(0)))
+        for m in rx.finditer(_fold(line)):
+            out.append(_finding(label, lineno, "personal-value", m.group(0)))
     return out
 
 
-def scan_text(path: str, text: str, personal: list[str] | None = None) -> list[Finding]:
+def _is_copyright(path: str, line: str) -> bool:
+    # The licence names its copyright holder by design.
+    return path == "LICENSE" and line.lstrip().lower().startswith("copyright")
+
+
+def scan_text(path: str, text: str, personal: list[str] | None = None,
+              shown: str | None = None) -> list[Finding]:
     """Content rules (3 and 4) on a text file's lines."""
     rx = _personal_regex(personal or [])
+    label = shown or path
     in_fixtures = path.startswith("tests/fixtures/")
     out: list[Finding] = []
-    for i, line in enumerate(text.splitlines(), 1):
-        # The licence names its copyright holder by design.
-        exempt = path == "LICENSE" and line.lstrip().lower().startswith("copyright")
-        out += _scan_line(path, i, line, rx, in_fixtures=in_fixtures, exempt_personal=exempt)
+    # split("\n"), not splitlines(): the latter also splits on \x0b, \x0c, \x1c...
+    # and would shift line numbers.
+    for i, line in enumerate(text.split("\n"), 1):
+        out += _scan_line(label, i, line, rx, in_fixtures=in_fixtures,
+                          exempt_personal=_is_copyright(path, line))
+    return out
+
+
+def _path_findings(path: str, shown: str, rx) -> list[Finding]:
+    out: list[Finding] = []
+    if not path_allowed(path):
+        out.append(_finding(shown, 0, "path-not-allowed", path))
+    if rx is not None:
+        for m in rx.finditer(_fold(path)):
+            out.append(_finding(shown, 0, "personal-value", m.group(0)))
     return out
 
 
 def scan_blob(path: str, data: bytes, personal: list[str] | None = None) -> list[Finding]:
     """All rules on one file's bytes."""
-    out: list[Finding] = []
     rx = _personal_regex(personal or [])
-    if not path_allowed(path):
-        out.append(_finding(path, 0, "path-not-allowed", path))
-    if rx is not None:
-        for m in rx.finditer(_fold(path)):
-            out.append(_finding(path, 0, "personal-value", m.group(0)))
+    shown = _display_path(path, rx)
+    out = _path_findings(path, shown, rx)
     if len(data) > MAX_BYTES:
-        out.append(_finding(path, 0, "file-too-large", str(len(data))))
+        out.append(_finding(shown, 0, "file-too-large", str(len(data))))
     suffix = PurePosixPath(path).suffix.lower()
     if b"\0" in data[:8000] or suffix in BINARY_EXTS:
         if not _is_synthetic_image(path):
-            out.append(_finding(path, 0, "binary-not-allowed", path))
+            out.append(_finding(shown, 0, "binary-not-allowed", path))
         return out
-    return out + scan_text(path, data.decode("utf-8", errors="replace"), personal)
+    return out + scan_text(path, data.decode("utf-8", errors="replace"), personal, shown)
 
 
 def _git(repo: Path, *args: str) -> bytes:
@@ -251,109 +292,181 @@ def list_files(repo: Path) -> list[str]:
 
 def staged_files(repo: Path) -> list[str]:
     out = _git(repo, "-c", "core.quotepath=false", "diff", "--cached", "--name-only",
-               "--diff-filter=ACMR", "-z")
+               "--diff-filter=ACMRT", "-z")
     return [p for p in out.decode("utf-8", "replace").split("\0") if p]
+
+
+def _index_modes(repo: Path) -> dict[str, str]:
+    out = _git(repo, "-c", "core.quotepath=false", "ls-files", "-s", "-z")
+    modes: dict[str, str] = {}
+    for entry in out.decode("utf-8", "replace").split("\0"):
+        meta, _, path = entry.partition("\t")
+        if path:
+            modes[path] = meta.split(" ", 1)[0]
+    return modes
 
 
 def scan_paths(repo: Path, paths: list[str], personal: list[str] | None = None,
                staged: bool = False) -> list[Finding]:
     """Scan files by repo-relative path: the working tree, or the index with ``staged``."""
     repo = Path(repo)
+    rx = _personal_regex(personal or [])
+    modes = _index_modes(repo) if staged else {}
     out: list[Finding] = []
     for rel in paths:
         if staged:
+            if modes.get(rel) in ("120000", "160000"):   # symlink, submodule
+                out.append(_finding(_display_path(rel, rx), 0, "not-a-regular-file", rel))
+                continue
             data = _git(repo, "cat-file", "blob", f":{rel}")
         else:
             target = repo / rel
             if target.is_symlink() or not target.is_file():
                 if target.exists() or target.is_symlink():
-                    out.append(_finding(rel, 0, "not-a-regular-file", rel))
+                    out.append(_finding(_display_path(rel, rx), 0, "not-a-regular-file", rel))
                 continue
             data = target.read_bytes()
         out += scan_blob(rel, data, personal)
     return out
 
 
-_COMMIT_SEP = b"\x01"
-_MSG_END = b"\x02"
-_HUNK = re.compile(r"^@@ -\S+ \+(\d+)")
-_DIFF_HEAD = re.compile(r"^diff --git a/(.+) b/\1$")
+_HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_OCTAL = re.compile(r"[0-7]{3}")
+_ESCAPES = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34}
+
+
+def _unquote_c(token: str) -> str | None:
+    """Undo git's C-style quoting of a path (``"a/x\\ty"``); None if malformed."""
+    if len(token) < 2 or token[0] != '"' or token[-1] != '"':
+        return None
+    body, out, i = token[1:-1], bytearray(), 0
+    while i < len(body):
+        c = body[i]
+        if c != "\\":
+            out += c.encode("utf-8")
+            i += 1
+        elif body[i + 1:i + 2] in _ESCAPES:
+            out.append(_ESCAPES[body[i + 1]])
+            i += 2
+        elif _OCTAL.fullmatch(body[i + 1:i + 4]):
+            out.append(int(body[i + 1:i + 4], 8))
+            i += 4
+        else:
+            return None
+    return out.decode("utf-8", "replace")
+
+
+def parse_diff_header(rest: str) -> str | None:
+    """Path of a ``diff --git`` header (``--no-renames``: both sides are the same).
+
+    None when the header cannot be parsed, which callers report as a finding.
+    """
+    m = re.fullmatch(r"a/(.+) b/\1", rest)
+    if m and '"' not in rest:
+        return m.group(1)
+    m = re.fullmatch(r'("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")', rest)
+    if not m:
+        return None
+    a, b = _unquote_c(m.group(1)), _unquote_c(m.group(2))
+    if a is None or b is None or not a.startswith("a/") or not b.startswith("b/") \
+            or a[2:] != b[2:]:
+        return None
+    return a[2:]
+
+
+def _commit_message(repo: Path, sha: str) -> str:
+    raw = _git(repo, "cat-file", "commit", sha)
+    return raw.partition(b"\n\n")[2].decode("utf-8", "replace")
 
 
 def scan_range(repo: Path, revs: list[str], personal: list[str] | None = None) -> list[Finding]:
     """Scan diffs and commit messages of the commits selected by ``revs``.
 
-    Added lines only, but every commit: content removed later is still in
-    history. ``Co-authored-by:`` trailer lines in messages are skipped (the
-    org's commit policy requires them).
+    Added lines only, but every commit (merges against each parent): content
+    removed later is still in history. ``Co-authored-by:`` trailer lines in
+    messages are skipped (the org's commit policy requires them).
     """
     repo = Path(repo)
     rx = _personal_regex(personal or [])
-    raw = _git(repo, "-c", "core.quotepath=false", "log", "-p", "-U0", "--no-color",
-               "--no-ext-diff", "--no-renames", "--format=%x01%H%x00%B%x02", *revs)
+    shas = _git(repo, "rev-list", "--reverse", *revs).decode("ascii", "replace").split()
     out: list[Finding] = []
-    for chunk in raw.split(_COMMIT_SEP)[1:]:
-        head, _, rest = chunk.partition(b"\0")
-        sha = head.decode("ascii", "replace")[:7]
-        msg, _, patch = rest.partition(_MSG_END)
-        label = f"{sha}:message"
-        for i, line in enumerate(msg.decode("utf-8", "replace").splitlines(), 1):
+    for sha in shas:
+        tag = sha[:7]
+        for i, line in enumerate(_commit_message(repo, sha).split("\n"), 1):
             if line.lower().startswith("co-authored-by:"):
                 continue
-            out += _scan_line(label, i, line, rx, in_fixtures=False)
-        out += _scan_patch(sha, patch.decode("utf-8", "replace"), rx)
-    return out
+            out += _scan_line(f"{tag}:message", i, line, rx, in_fixtures=False)
+        patch = _git(repo, "-c", "core.quotepath=false", "show", "-m", "--format=", "-p",
+                     "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", sha)
+        out += _scan_patch(tag, patch.decode("utf-8", "replace"), rx)
+    seen: set[tuple] = set()
+    unique = []
+    for f in out:
+        key = (f["path"], f["line"], f["rule"], f["excerpt"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(f)
+    return unique
 
 
-def _scan_patch(sha: str, patch: str, rx) -> list[Finding]:
+def _scan_patch(tag: str, patch: str, rx) -> list[Finding]:
+    """Added lines of one commit's ``-U0`` patch.
+
+    Hunk bodies are consumed by the line counts in their ``@@`` header, so an
+    added line that looks like a file header (``+++ x``) is still content.
+    Anything that does not parse is a finding (fail closed).
+    """
     out: list[Finding] = []
-    path = None
-    new_line = 0
-    for line in patch.splitlines():
-        m = _DIFF_HEAD.match(line)
-        if m:
-            path, new_line = m.group(1), 0
+    path: str | None = None
+    deleted = False
+    old_left = new_left = new_line = 0
+
+    def finish() -> None:
+        if path is not None and not deleted:
+            out.extend(_path_findings(path, f"{tag}:{_display_path(path, rx)}", rx))
+
+    for line in patch.split("\n"):
+        if old_left > 0 or new_left > 0:
+            if line.startswith("+") and new_left > 0 and path is not None:
+                out += _scan_line(f"{tag}:{_display_path(path, rx)}", new_line, line[1:], rx,
+                                  in_fixtures=path.startswith("tests/fixtures/"),
+                                  exempt_personal=_is_copyright(path, line[1:]))
+                new_left -= 1
+                new_line += 1
+                continue
+            if line.startswith("-") and old_left > 0:
+                old_left -= 1
+                continue
+            if line.startswith("\\"):
+                continue
+            out.append(_finding(f"{tag}:(diff)", 0, "unparseable-diff", "hunk"))
+            old_left = new_left = 0
+        if line.startswith("diff --git "):
+            finish()
+            path = parse_diff_header(line[len("diff --git "):])
             deleted = False
+            if path is None:
+                out.append(_finding(f"{tag}:(diff)", 0, "unparseable-diff", "header"))
             continue
         if path is None:
             continue
         if line.startswith("deleted file mode"):
             deleted = True
-            continue
-        if line.startswith(("new file mode", "index ", "similarity ", "old mode", "new mode")):
-            continue
-        if line.startswith("--- ") or line.startswith("+++ "):
-            if line.startswith("+++ ") and not deleted:
-                # First proof the file has content: apply the path-level rules once.
-                out += _path_findings(sha, path, rx)
-            continue
-        if line.startswith("Binary files ") or line.startswith("GIT binary patch"):
-            if not deleted:
-                out += _path_findings(sha, path, rx)
-                if not _is_synthetic_image(path):
-                    out.append(_finding(f"{sha}:{path}", 0, "binary-not-allowed", path))
-            continue
-        h = _HUNK.match(line)
-        if h:
-            new_line = int(h.group(1))
-            continue
-        if line.startswith("+"):
-            out += _scan_line(f"{sha}:{path}", new_line, line[1:], rx,
-                              in_fixtures=path.startswith("tests/fixtures/"),
-                              exempt_personal=(path == "LICENSE"
-                                               and line[1:].lstrip().lower().startswith("copyright")))
-            new_line += 1
-    return out
-
-
-def _path_findings(sha: str, path: str, rx) -> list[Finding]:
-    out: list[Finding] = []
-    label = f"{sha}:{path}"
-    if not path_allowed(path):
-        out.append(_finding(label, 0, "path-not-allowed", path))
-    if rx is not None:
-        for m in rx.finditer(_fold(path)):
-            out.append(_finding(label, 0, "personal-value", m.group(0)))
+        elif line.startswith(("new file mode 120000", "new mode 120000",
+                              "new file mode 160000", "new mode 160000")):
+            out.append(_finding(f"{tag}:{_display_path(path, rx)}", 0,
+                                "not-a-regular-file", path))
+        elif line.startswith(("Binary files ", "GIT binary patch")):
+            if not deleted and not _is_synthetic_image(path):
+                out.append(_finding(f"{tag}:{_display_path(path, rx)}", 0,
+                                    "binary-not-allowed", path))
+        else:
+            h = _HUNK.match(line)
+            if h:
+                old_left = int(h.group(1)) if h.group(1) is not None else 1
+                new_line = int(h.group(2))
+                new_left = int(h.group(3)) if h.group(3) is not None else 1
+    finish()
     return out
 
 
@@ -362,13 +475,14 @@ def scan_history(repo: Path, personal: list[str] | None = None) -> list[Finding]
     return scan_range(repo, ["--branches", "--tags"], personal)
 
 
+
 # --------------------------------------------------------------------- CLI
 
 def load_personal(data_override: str | None = None) -> list[str]:
     """Personal patterns for the resolved data folder.
 
     No data folder at all (someone else cloned the repo) means generic rules
-    only. A data folder that exists but cannot be used is an error: running
+    only, with one warning line on stderr (AC-14.2). A data folder that exists but cannot be used is an error: running
     with weaker rules than the owner expects would fail open.
     """
     from . import config  # noqa: PLC0415
@@ -377,6 +491,7 @@ def load_personal(data_override: str | None = None) -> list[str]:
         ctx = config.load_context(data_override)
     except SecError as err:
         if err.code == "data-dir-not-found":
+            print(NO_DATA_WARNING, file=sys.stderr)
             return []
         raise
     return personal_patterns(ctx)
