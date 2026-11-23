@@ -410,3 +410,97 @@ def test_update_without_an_install_and_bad_combinations(layout):
     assert install(code, "--update", "--check").returncode == 2
     assert install(code, "--update", "--demo").returncode == 2
     assert not (data / "sec.toml").exists()
+
+
+# ------------------------------------------------------- review fixes (T10)
+
+def test_adopt_commits_hand_edits_separately(layout):
+    data, code = layout
+    data.mkdir(exist_ok=True)
+    (data / "pendencias.md").write_text("# Pendências\n\n## Minhas (Ana Exemplo)\n\n- [ ] Send the demo\n")
+    subprocess.run(["git", "-C", str(data), "init", "-q", "-b", "main"], check=True)
+    (data / ".gitignore").write_text("sec/\n")
+    git(data, "add", "-A")
+    git(data, "commit", "-qm", "baseline")
+    (data / "knowledge").mkdir()
+    (data / "knowledge" / "hand.md").write_text("edited by hand\n")             # uncommitted
+    r = install(code, "--skip-tests", "--yes", "--adopt", *PERSON)
+    assert r.returncode == 0, r.stdout + r.stderr
+    subjects = git(data, "log", "--format=%s").splitlines()
+    assert "sec: migração" in subjects and "chore: manual edits before sec" in subjects
+    assert "knowledge/hand.md" not in git(data, "show", "--name-only", "--format=", "HEAD")
+    assert "hand.md" in git(data, "show", "--name-only", "--format=", "HEAD~1")
+
+
+def test_existing_gitignore_without_trailing_newline(layout):
+    data, code = layout
+    data.mkdir(exist_ok=True)
+    (data / ".gitignore").write_text("foo")                                    # no newline
+    real_install(layout)
+    lines = (data / ".gitignore").read_text().splitlines()
+    assert "foo" in lines and ".claude/settings.local.json" in lines and "sec/" in lines
+
+
+def test_check_flags_a_missing_ignore_line_for_the_repo(layout):
+    data, code = layout
+    real_install(layout)
+    gi = data / ".gitignore"
+    gi.write_text("\n".join(line for line in gi.read_text().splitlines() if line != "sec/") + "\n")
+    r = install(code, "--check")
+    assert r.returncode == 1 and "FAIL  code repo is not in the data repo .gitignore" in r.stdout
+
+
+@pytest.mark.parametrize("state", ["merge", "detached"])
+def test_refuses_a_data_repo_mid_merge_or_detached(layout, state):
+    data, code = layout
+    real_install(layout)
+    if state == "merge":
+        (data / ".git" / "MERGE_HEAD").write_text(git(data, "rev-parse", "HEAD") + "\n")
+    else:
+        git(data, "checkout", "-q", "--detach")
+    (data / ".gitignore").write_text("only-this\n")                           # would force a commit
+    r = install(code, "--skip-tests", "--yes", *PERSON)
+    assert r.returncode == 2 and "merge" in r.stderr and "Traceback" not in r.stderr
+
+
+def test_does_not_replace_a_foreign_hook_link(layout):
+    data, code = layout
+    subprocess.run(["git", "-C", str(code), "init", "-q", "-b", "main"], check=True)
+    hook = code / ".git" / "hooks" / "pre-commit"
+    os.symlink("/somewhere/else/hooks/pre-commit", hook)
+    r = install(code, "--skip-tests", "--yes", *PERSON)
+    assert r.returncode == 2 and os.readlink(hook) == "/somewhere/else/hooks/pre-commit"
+
+
+def test_remote_is_refused_before_anything_is_written(layout):
+    data, code = layout
+    data.mkdir(exist_ok=True)
+    subprocess.run(["git", "-C", str(data), "init", "-q", "-b", "main"], check=True)
+    git(data, "remote", "add", "origin", "https://example.invalid/x.git")
+    r = install(code, "--skip-tests", "--yes", *PERSON)
+    assert r.returncode == 2
+    assert not (data / "sec.toml").exists()
+    assert not Path(os.environ["HOME"], ".config", "sec", "path").exists()
+
+
+def test_pointer_pointing_elsewhere_is_only_changed_with_confirmation(layout, tmp_path):
+    data, code = layout
+    ptr = Path(os.environ["HOME"], ".config", "sec", "path")
+    ptr.parent.mkdir(parents=True)
+    ptr.write_text("/other/data\n")
+    r = install(code, "--skip-tests", *PERSON, "--no-adopt")
+    assert r.returncode == 0 and ptr.read_text() == "/other/data\n"            # no terminal: declined
+    r = install(code, "--skip-tests", "--yes", *PERSON)
+    assert r.returncode == 0 and ptr.read_text().strip() == str(data.resolve())
+
+
+def test_tilde_in_data_is_expanded_and_the_repo_check_uses_real_paths(layout, tmp_path):
+    data, code = layout
+    home = Path(os.environ["HOME"])
+    r = install(code, "--skip-tests", "--yes", *PERSON, "--data", "~/mydata")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (home / "mydata" / "sec.toml").is_file() and not (code / "~").exists()
+    link = tmp_path / "alias"
+    os.symlink(code, link)
+    r = install(code, "--skip-tests", "--yes", *PERSON, "--data", str(link / "newdata"))
+    assert r.returncode == 2 and not (code / "newdata").exists()

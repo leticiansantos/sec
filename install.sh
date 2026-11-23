@@ -145,15 +145,16 @@ check_env() {
 
 resolve_data() {
   [ -n "$DATA" ] || DATA=$(dirname "$REPO")
+  case $DATA in "~"|"~/"*) DATA=$HOME${DATA#"~"} ;; esac
   case $DATA in /*) ;; *) DATA=$PWD/$DATA ;; esac
-  case $DATA in "~"*) DATA=$HOME${DATA#"~"} ;; esac
-  if [ -d "$DATA" ]; then DATA=$(cd "$DATA" && pwd -P); fi
+  DATA=$("$PY" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$DATA")
   case $DATA/ in "$REPO"/*) die "a pasta de dados não pode ficar dentro do repositório de código" \
                                  "the data folder must not be inside the code repository" ;; esac
 }
 
 setup_code_repo() {
-  if ! git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1; then
+  # its own git root: a parent repo (the data folder) must not be mistaken for it
+  if [ "$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null || true)" != "$REPO" ]; then
     git -C "$REPO" init -q -b main
     say "repositório de código: git init" "code repo: git init"
   fi
@@ -167,8 +168,10 @@ setup_code_repo() {
     target=$(relpath "$REPO/hooks/$h" "$hooks")
     if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
       continue
-    elif [ -L "$link" ] && [ "$(basename "$(dirname "$(readlink "$link")")")" = hooks ]; then
-      ln -sfn "$target" "$link"   # our link, repo was moved
+    elif [ "$UPDATE" = 1 ] && [ -L "$link" ] &&
+         [ "$(basename "$(readlink "$link")")" = "$h" ] &&
+         [ "$(basename "$(dirname "$(readlink "$link")")")" = hooks ]; then
+      ln -sfn "$target" "$link"   # our link, and the repo was moved
     elif [ -e "$link" ] || [ -L "$link" ]; then
       die "já existe um hook $h diferente em $hooks; mova-o e rode de novo" \
           "a different $h hook already exists in $hooks; move it away and run again"
@@ -185,11 +188,11 @@ setup_venv() {
     "$PY" -m venv "$REPO/.venv"
   fi
   if ! "$REPO/.venv/bin/python" -c 'import pytest' 2>/dev/null; then
-    "$REPO/.venv/bin/pip" install -q pytest
+    "$REPO/.venv/bin/python" -m pip install -q pytest
   fi
   if [ "$SKIP_TESTS" = 0 ]; then
     say "rodando os testes..." "running the tests..."
-    (cd "$REPO" && .venv/bin/pytest -q) || {
+    (cd "$REPO" && ./.venv/bin/python -m pytest -q) || {
       say "os testes falharam; nada mais foi instalado." "tests failed; nothing else was installed."
       exit 1
     }
@@ -240,6 +243,12 @@ write_pointer() {
   [ "$DEMO" = 0 ] || return 0
   local ptr=$HOME/.config/sec/path
   if [ -f "$ptr" ] && [ "$(cat "$ptr")" = "$DATA" ]; then return 0; fi
+  if [ -s "$ptr" ] && ! confirm "~/.config/sec/path aponta para outra pasta ($(cat "$ptr")). Trocar para $DATA?" \
+                                  "~/.config/sec/path points to another folder ($(cat "$ptr")). Switch it to $DATA?"; then
+    say "ponteiro mantido; abra o claude na pasta de dados ou use SEC_DATA_DIR" \
+        "pointer left as it is; open claude in the data folder or use SEC_DATA_DIR"
+    return 0
+  fi
   mkdir -p "$(dirname "$ptr")"
   printf '%s\n' "$DATA" >"$ptr"
   say "ponteiro gravado em ~/.config/sec/path" "pointer written to ~/.config/sec/path"
@@ -248,6 +257,8 @@ write_pointer() {
 ensure_gitignore() { # prints 1 when .gitignore changed
   local gi=$DATA/.gitignore line changed=0 rel
   [ -f "$gi" ] || { : >"$gi"; changed=1; }
+  # a last line without a newline would glue to the first line we append
+  if [ -s "$gi" ] && [ -n "$(tail -c 1 "$gi")" ]; then printf '\n' >>"$gi"; changed=1; fi
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     grep -qxF -- "$line" "$gi" || { printf '%s\n' "$line" >>"$gi"; changed=1; }
@@ -284,6 +295,13 @@ setup_data() {
     say "pasta de dados: git init" "data folder: git init"
   fi
   ensure_data_guard
+  if [ "$fresh" = 0 ] && gitd rev-parse --verify -q HEAD >/dev/null; then
+    if [ -e "$DATA/.git/MERGE_HEAD" ] || [ -d "$DATA/.git/rebase-merge" ] || [ -d "$DATA/.git/rebase-apply" ] ||
+       ! git -C "$DATA" symbolic-ref -q HEAD >/dev/null; then
+      die "a pasta de dados está no meio de um merge/rebase ou com HEAD solto; resolva e rode de novo" \
+          "the data folder is mid-merge/rebase or on a detached HEAD; resolve it and run again"
+    fi
+  fi
   changed=$(ensure_gitignore)
   local pend_before=0
   [ -f "$DATA/$(sec_path pending)" ] && pend_before=1
@@ -317,6 +335,7 @@ adopt_existing() {
   [ "$changed" = True ] || return 0
   printf '%s' "$out" | json_get diff
   if [ "$ADOPT" = yes ] || { [ -z "$ADOPT" ] && confirm "Adotar o pendencias.md existente (numerar itens)?" "Adopt the existing pendencias.md (number the items)?"; }; then
+    secd snapshot >/dev/null   # hand edits get their own commit, so undo cannot revert them
     secd migrate >/dev/null
     secd commit "sec: migração" >/dev/null
     ADOPTED=1
@@ -453,6 +472,15 @@ run_check() {
   else
     fail "data folder is not a git repository"
   fi
+  case $REPO/ in
+    "$DATA"/*)
+      if [ -f "$DATA/.gitignore" ] && grep -qxF -- "$(relpath "$REPO" "$DATA")/" "$DATA/.gitignore"; then
+        ok "code repo is git-ignored by the data repo"
+      else
+        fail "code repo is not in the data repo .gitignore"
+      fi
+      ;;
+  esac
   local link_path=$DATA/.claude/skills/sec
   if [ -L "$link_path" ] && [ "$(cd "$link_path" 2>/dev/null && pwd -P)" = "$REPO/skill" ]; then
     ok "skill link"
@@ -515,6 +543,10 @@ if [ "$CHECK" = 1 ]; then
   exit 1
 fi
 
+if [ -e "$DATA/.git" ] && [ -n "$(git -C "$DATA" remote 2>/dev/null)" ]; then
+  die "a pasta de dados tem um remote git; o sec nunca envia dados. Remova-o." \
+      "the data folder has a git remote; sec never pushes data. Remove it."
+fi
 mkdir -p "$DATA"
 DATA=$(cd "$DATA" && pwd -P)
 PEND_EXISTED=0

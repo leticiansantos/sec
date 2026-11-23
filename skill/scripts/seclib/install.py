@@ -119,7 +119,10 @@ def selftest(data_dir: Path) -> dict[str, Any]:
         _git(data_dir, "clean", "-q", "-fd")
         _git(data_dir, "switch", "-q", head)
         _git(data_dir, "branch", "-q", "-D", branch)
-    clean = not _git(data_dir, "status", "--porcelain").stdout.strip()
+    back = _git(data_dir, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == head
+    clean = back and not _git(data_dir, "status", "--porcelain").stdout.strip()
+    if not back:
+        failed = failed or "branch-not-restored"
     ok = failed is None and clean
     return {"ok": ok, "steps": steps, **({"failed": failed or "tree-not-clean"} if not ok else {})}
 
