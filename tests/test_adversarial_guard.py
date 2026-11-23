@@ -27,7 +27,7 @@ def guard(stdin, env, *args, cwd=None):
     return run_py(GUARD, *args, stdin=stdin, env=env, cwd=cwd)
 
 
-# ---- baseline: the one allowed call -------------------------------------
+# ---- baseline: the one allowed call --------------------
 
 def test_baseline_self_dm_history_allowed(env):
     cp = guard(slack_call("conversations.history", {"channel": SELF_DM, "limit": 20}), env)
@@ -42,7 +42,7 @@ def test_baseline_allowed_from_subfolder_with_project_dir(tmp_path):
     assert is_allowed(cp), out(cp)
 
 
-# ---- other channels / people ---------------------------------------------
+# ---- other channels / people --------------------
 
 @pytest.mark.parametrize("channel", [
     "CEXAMPLE99",            # another channel
@@ -88,7 +88,7 @@ def test_extra_channels_in_params_denied(env):
     assert is_denied(cp), out(cp)
 
 
-# ---- other endpoints -------------------------------------------------------
+# ---- other endpoints --------------------
 
 @pytest.mark.parametrize("endpoint", [
     "conversations.replies", "conversations.list", "conversations.info", "conversations.members",
@@ -111,7 +111,7 @@ def test_missing_endpoint_denied(env):
     assert is_denied(guard(raw, env))
 
 
-# ---- other tools ----------------------------------------------------------
+# ---- other tools --------------------
 
 @pytest.mark.parametrize("tool", [
     "mcp__slack__slack_write_api_call", "mcp__slack__slack_batch_write_api_call",
@@ -147,7 +147,7 @@ def test_extra_tool_arguments_denied(env, extra):
     assert is_denied(cp), out(cp)
 
 
-# ---- odd JSON / stdin -------------------------------------------------------
+# ---- odd JSON / stdin --------------------
 
 @pytest.mark.parametrize("stdin", [
     "", "   ", "\n", "not json", "{", "}", "[]", "null", "42", '"string"', "true", "{}",
@@ -182,7 +182,7 @@ def test_unknown_cli_flag_does_not_open_the_lock(env):
     assert is_denied(cp), out(cp)
 
 
-# ---- config problems: fail closed -------------------------------------------------
+# ---- config problems: fail closed --------------------
 
 def test_no_data_dir_denies_even_the_good_call(tmp_path):
     cp = guard(slack_call("conversations.history", {"channel": SELF_DM}), {"SEC_DATA_DIR": str(tmp_path / "nope")})
@@ -239,7 +239,7 @@ def test_conflicting_config_sources_use_documented_order(tmp_path):
     assert is_denied(cp), out(cp)
 
 
-# ---- --deny-all (dev sessions in sec/, AC-11.10) -------------------------------------
+# ---- --deny-all (dev sessions in sec/, AC-11.10) --------------------
 
 @pytest.mark.parametrize("params", [{"channel": SELF_DM}, {"channel": "CEXAMPLE99"}, {}])
 def test_deny_all_denies_everything(env, params):
@@ -252,7 +252,7 @@ def test_deny_all_denies_without_config_and_with_garbage(tmp_path):
                            {"SEC_DATA_DIR": str(tmp_path)}, "--deny-all"))
 
 
-# ---- the lock files themselves (AC-11.1, 11.9, 11.10) ------------------------------------
+# ---- the lock files themselves (AC-11.1, 11.9, 11.10) --------------------
 
 REQUIRED_DENY = [
     "slack_write_api_call", "slack_batch_write_api_call", "gmail_message_send", "gmail_draft_create",

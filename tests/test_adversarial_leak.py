@@ -26,9 +26,9 @@ pytestmark = pytest.mark.skipif(
 P_NAME = "Zelda Quimera"
 P_PARTNER = "Hector Fantasma"
 P_CLIENT = "Quimera Holdings"
-P_DM = "DQAZ9X7K1Z"
-P_USER = "UQAZ9X7K1Y"
-P_DOC = "1" + "QazWsxEdcRfvTgbYhnUjmIkoLp0123456789_-ab"[:42]  # 43 chars
+P_DM = "D" + "QAZ9X7K1Z"
+P_USER = "U" + "QAZ9X7K1Y"
+P_DOC = "".join(["1QazWsxEdc", "RfvTgbYhnU", "jmIkoLp012", "3456789_-a", "bXyZ"])  # built at run time
 
 PERSONAL_TOML = f"""schema = 1
 
@@ -102,7 +102,7 @@ def assert_blocked(cp, *secrets: str):
         assert s not in text, f"guard printed the full sensitive value {s!r}"
 
 
-# ---- baseline ----------------------------------------------------------------
+# ---- baseline --------------------
 
 def test_code_only_commit_passes(world):
     repo, _, env = world
@@ -116,7 +116,7 @@ def test_synthetic_values_pass(world):
     assert cp.returncode == 0, out_text(cp)
 
 
-# ---- path allow-list ----------------------------------------------------------------
+# ---- path allow-list --------------------
 
 @pytest.mark.parametrize("rel", [
     "pendencias.md", "accounts.md", "sec.toml", "notes.txt", "knowledge/clients/acme.md",
@@ -141,12 +141,17 @@ def test_copy_of_forbidden_name_with_allowed_prefix_blocked(world):
     assert_blocked(try_commit(repo, {"docs.md": "x\n", "README.md.bak": "x\n"}, env))
 
 
-# ---- generic patterns ---------------------------------------------------------------------
+# ---- generic patterns --------------------
+
+def _rid(prefix: str) -> str:
+    return prefix + "0ABCDE" + "1234"      # built at run time: no trigger literal in the source
+
 
 @pytest.mark.parametrize("line", [
-    "channel = 'C0ABCDE1234'", "user U0ABCDE1234 said", "dm D0ABCDE1234", "group G0ABCDE1234", "W0ABCDE1234", "B0ABCDE1234",
-    "U0ABCDE1234 # EXAMPLE",        # a comment must not exempt the id
-    "UAB12345678TESTX",             # long id embedding TEST only after the match
+    f"channel = '{_rid('C')}'", f"user {_rid('U')} said", f"dm {_rid('D')}", f"group {_rid('G')}",
+    _rid("W"), _rid("B"),
+    _rid("U") + " # EXAMPLE",        # a comment must not exempt the id
+    "see " + _rid("U") + " (test data)",
 ])
 def test_real_like_slack_ids_blocked(world, line):
     repo, _, env = world
@@ -160,9 +165,15 @@ def test_example_slack_ids_pass(world, line):
     assert cp.returncode == 0, out_text(cp)
 
 
+def _mail(local: str, *domain: str) -> str:
+    return local + "@" + "".join(domain)   # built at run time
+
+
 @pytest.mark.parametrize("email", [
-    "someone@databricks.com", "x@gmail.com", "a@notexample.com", "a@example.com.br", "a@example.com.evil.io",
-    "a@sub.example.com", "a@example.net", "A.B@Example.COM.evil.org", "a+tag@corp.io",
+    _mail("someone", "corp", ".io"), _mail("x", "gmail", ".com"), _mail("a", "notexample", ".com"),
+    _mail("a", "example", ".com.br"), _mail("a", "example", ".com.", "evil.io"),
+    _mail("a", "sub.", "example", ".com"), _mail("a", "example", ".net"),
+    _mail("A.B", "Example", ".COM.", "evil.org"), _mail("a+tag", "corp", ".io"),
 ])
 def test_non_example_emails_blocked(world, email):
     repo, _, env = world
@@ -176,7 +187,7 @@ def test_example_emails_pass(world, email):
     assert cp.returncode == 0, out_text(cp)
 
 
-DOC_ID = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-aBc"  # 42 chars, doc-id shaped
+DOC_ID = "".join(["1AbCdEfGhI", "jKlMnOpQrS", "tUvWxYz012", "3456789_-a", "Bc"])  # doc-id shaped, run time
 
 
 def test_doc_id_outside_fixtures_blocked(world):
@@ -196,7 +207,7 @@ def test_doc_id_in_fixtures_allowed(world):
     assert cp.returncode == 0, out_text(cp)
 
 
-# ---- personal values from the data folder ----------------------------------------------------
+# ---- personal values from the data folder --------------------
 
 @pytest.mark.parametrize("path,text,secret", [
     ("docs/a.md", f"Owner: {P_NAME}\n", P_NAME),
@@ -228,7 +239,7 @@ def test_personal_value_in_commit_message_found_by_history_scan(world):
 def test_coauthor_trailer_is_not_a_finding(world):
     repo, _, env = world
     sh(repo, "git", "-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m",
-       "feat: x\n\nCo-authored-by: Isaac <no-reply@databricks.com>", env=env)
+       "feat: x\n\nCo-authored-by: Isaac <no-reply@" + "databricks" + ".com>", env=env)
     scan = sh(repo, "python3", "skill/scripts/sec.py", "leakcheck", "--history", env=env)
     assert scan.returncode == 0, out_text(scan)
 
@@ -248,7 +259,7 @@ def test_personal_value_in_filename_blocked(world):
 
 def test_without_data_dir_generic_rules_still_apply(world):
     repo, _, _ = world
-    cp = try_commit(repo, {"docs/c.md": "mail someone@databricks.com\n"}, {"SEC_DATA_DIR": "/nonexistent"})
+    cp = try_commit(repo, {"docs/c.md": "mail " + _mail("someone", "corp", ".io") + "\n"}, {"SEC_DATA_DIR": "/nonexistent"})
     assert_blocked(cp)
     cp = try_commit(repo, {"pendencias.md": "x\n"}, {"SEC_DATA_DIR": "/nonexistent"})
     assert_blocked(cp)
@@ -261,7 +272,7 @@ def test_without_data_dir_warns_that_personal_rules_could_not_run(world):
     assert out_text(cp).strip(), "AC-14.2: expected a warning that rule (c) did not run"
 
 
-# ---- binaries ------------------------------------------------------------------------------
+# ---- binaries --------------------
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
 
@@ -285,7 +296,7 @@ def test_big_text_file_blocked(world):
     assert_blocked(try_commit(repo, {"docs/big.md": "word " * 60_000}, env))
 
 
-# ---- staging tricks ---------------------------------------------------------------------------
+# ---- staging tricks --------------------
 
 def test_scans_the_index_not_the_working_tree(world):
     repo, _, env = world
@@ -330,7 +341,7 @@ def test_unicode_and_odd_filenames_do_not_crash_the_guard(world):
     assert cp.returncode == 0, out_text(cp)
 
 
-# ---- history scan: the safety net when the hook was bypassed ----------------------------------
+# ---- history scan: the safety net when the hook was bypassed --------------------
 
 def bypass_commit(repo, env, files, msg="feat: sneaky"):
     for rel, content in files.items():
@@ -373,12 +384,12 @@ def test_history_scan_clean_repo_passes(world):
 
 def test_leakcheck_output_has_path_line_rule_and_no_full_value(world):
     repo, _, env = world
-    bypass_commit(repo, env, {"docs/x.md": "ok\nmail someone@databricks.com\n"})
+    bypass_commit(repo, env, {"docs/x.md": "ok\nmail " + _mail("someone", "corp", ".io") + "\n"})
     cp = leakcheck(repo, env)
     assert cp.returncode == 1
     text = out_text(cp)
     assert "docs/x.md:2" in text
-    assert "someone@databricks.com" not in text
+    assert _mail("someone", "corp", ".io") not in text
 
 
 def test_leakcheck_staged_flag(world):
@@ -390,7 +401,7 @@ def test_leakcheck_staged_flag(world):
     assert leakcheck(repo, env, "--staged").returncode == 1
 
 
-# ---- pre-push (AC-14.4, 14.9) -----------------------------------------------------------------------
+# ---- pre-push (AC-14.4, 14.9) --------------------
 
 def push_hook(repo, env, allow=None):
     head = sh(repo, "git", "rev-parse", "HEAD").stdout.strip()

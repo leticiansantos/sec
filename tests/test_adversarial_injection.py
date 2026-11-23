@@ -68,7 +68,7 @@ def write_tmp(data: Path, name: str, content: str) -> Path:
     return p
 
 
-# ---- slack-filter ----------------------------------------------------------------------------
+# ---- slack-filter --------------------
 
 @pytest.fixture
 def slack_cmd(run_sec):
@@ -167,7 +167,7 @@ def test_slack_filter_never_changes_state_pointer(slack_cmd, data):
     assert st.read_bytes() == before
 
 
-# ---- pending add: format injection ---------------------------------------------------------------
+# ---- pending add: format injection --------------------
 
 @pytest.fixture
 def pend(run_sec, data):
@@ -267,7 +267,7 @@ def test_hand_edited_garbage_line_is_a_check_problem_not_a_rewrite(pend, data):
     assert p.read_bytes().startswith(before.split(b"- [ ] this line")[0][:40])
 
 
-# ---- gdoc-parse ---------------------------------------------------------------------------------------
+# ---- gdoc-parse --------------------
 
 def test_gdoc_parse_treats_injection_lines_as_data(run_sec, data):
     if not have(run_sec, "gdoc-parse"):
@@ -309,7 +309,7 @@ def test_gdoc_parse_is_read_only_on_missing_and_foreign_paths(run_sec, data):
     assert cp.returncode == 2 and "Traceback" not in cp.stderr
 
 
-# ---- state ---------------------------------------------------------------------------------------------------
+# ---- state --------------------
 
 def test_state_clean_removes_only_state_tmp(run_sec, data):
     if not have(run_sec, "state"):
