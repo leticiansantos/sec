@@ -9,6 +9,9 @@
 #   --data DIR          data folder (default: the parent of this repo)
 #   --demo              synthetic data and example values, no questions, and the
 #                       pointer file ~/.config/sec/path is left alone
+#   --update            after a `git pull` or after moving the repo: redo the hook links, the skill
+#                       link and the lock, and upgrade the data format (preview + confirmation).
+#                       Never changes any data file otherwise.
 #   --check             only verify (config, hooks, skill link, lock, remotes); exit 1
 #                       if anything differs. Writes nothing.
 #   --yes               answer yes to confirmations (needed when not on a terminal)
@@ -28,6 +31,7 @@ SEC_PY_REL=skill/scripts/sec.py
 DATA=""
 DEMO=0
 CHECK=0
+UPDATE=0
 YES=0
 ADOPT=""
 SKIP_VENV=0
@@ -257,13 +261,7 @@ ensure_gitignore() { # prints 1 when .gitignore changed
   echo "$changed"
 }
 
-setup_data() {
-  local fresh=0 changed created
-  if [ ! -e "$DATA/.git" ]; then
-    git -C "$DATA" init -q -b main
-    fresh=1
-    say "pasta de dados: git init" "data folder: git init"
-  fi
+ensure_data_guard() { # no remote, and a pre-push hook that always refuses
   if [ -n "$(git -C "$DATA" remote)" ]; then
     die "a pasta de dados tem um remote git; o sec nunca envia dados. Remova-o." \
         "the data folder has a git remote; sec never pushes data. Remove it."
@@ -276,6 +274,16 @@ setup_data() {
     printf '#!/bin/sh\necho "%s" >&2\nexit 1\n' "$DATA_PREPUSH_MARK" >"$hook"
     chmod +x "$hook"
   fi
+}
+
+setup_data() {
+  local fresh=0 changed created
+  if [ ! -e "$DATA/.git" ]; then
+    git -C "$DATA" init -q -b main
+    fresh=1
+    say "pasta de dados: git init" "data folder: git init"
+  fi
+  ensure_data_guard
   changed=$(ensure_gitignore)
   local pend_before=0
   [ -f "$DATA/$(sec_path pending)" ] && pend_before=1
@@ -323,7 +331,9 @@ setup_link() {
   link=$dir/sec
   mkdir -p "$dir"
   if [ -L "$link" ] && [ "$(cd "$link" 2>/dev/null && pwd -P)" = "$REPO/skill" ]; then return 0; fi
-  if [ -e "$link" ] || [ -L "$link" ]; then
+  if [ "$UPDATE" = 1 ] && [ -L "$link" ]; then
+    rm "$link"   # a symlink only: the repo moved, so redo it
+  elif [ -e "$link" ] || [ -L "$link" ]; then
     die "já existe outro skill 'sec' em $link; remova-o ou ajuste-o" \
         "another 'sec' skill already exists at $link; remove or fix it"
   fi
@@ -368,6 +378,43 @@ run_selftest() {
     exit 1
   }
   say "teste ponta a ponta ok" "end-to-end test ok"
+}
+
+update_schema() {
+  local out from to diff
+  if ! out=$(secd upgrade --dry-run 2>&1); then
+    printf '%s\n' "$out" >&2
+    exit 2
+  fi
+  from=$(printf '%s' "$out" | json_get from)
+  to=$(printf '%s' "$out" | json_get to)
+  diff=$(printf '%s' "$out" | json_get diff)
+  if [ "$from" = "$to" ] && [ -z "$diff" ]; then
+    say "formato dos dados já está na versão $to" "data format is already at version $to"
+    return 0
+  fi
+  say "O formato dos dados vai de $from para $to. Diferença:" "The data format goes from $from to $to. Diff:"
+  printf '%s\n' "$diff"
+  confirm "Aplicar o upgrade?" "Apply the upgrade?" || die "upgrade não aplicado" "upgrade not applied"
+  secd upgrade >/dev/null
+  say "upgrade aplicado e commitado (sec: upgrade schema); 'desfaz' reverte" \
+      "upgrade applied and committed (sec: upgrade schema); 'undo' reverts it"
+}
+
+run_update() {
+  [ -f "$DATA/sec.toml" ] && [ -e "$DATA/.git" ] ||
+    die "nada para atualizar em $DATA: rode install.sh primeiro" "nothing to update in $DATA: run install.sh first"
+  LANG_SEC=$(config_language)
+  setup_code_repo
+  SKIP_TESTS=1
+  setup_venv
+  ensure_data_guard
+  setup_link
+  update_schema
+  setup_lock
+  write_pointer
+  say "Atualizado. Dados intactos; confira com: install.sh --check" \
+      "Updated. Data untouched; verify with: install.sh --check"
 }
 
 # -------------------------------------------------------------------- check
@@ -430,6 +477,7 @@ while [ $# -gt 0 ]; do
     --data) [ $# -ge 2 ] || die "--data precisa de um valor" "--data needs a value"; DATA=$2; shift ;;
     --demo) DEMO=1 ;;
     --check) CHECK=1 ;;
+    --update) UPDATE=1 ;;
     --yes) YES=1 ;;
     --adopt) ADOPT=yes ;;
     --no-adopt) ADOPT=no ;;
@@ -454,6 +502,13 @@ check_env
 if [ "$DEMO" = 1 ] && [ -z "$DATA" ]; then DATA=${TMPDIR:-/tmp}/sec-demo; fi
 resolve_data
 
+if [ "$UPDATE" = 1 ] && { [ "$CHECK" = 1 ] || [ "$DEMO" = 1 ]; }; then
+  die "--update não combina com --check nem --demo" "--update cannot be combined with --check or --demo"
+fi
+if [ "$UPDATE" = 1 ]; then
+  run_update
+  exit 0
+fi
 if [ "$CHECK" = 1 ]; then
   run_check && exit 0
   say "$FAILS verificação(ões) falharam." "$FAILS check(s) failed."

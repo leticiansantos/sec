@@ -3,3 +3,5 @@
 .claude/skills/
 state/tmp/
 .DS_Store
+.venv/
+.team/

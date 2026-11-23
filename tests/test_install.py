@@ -327,3 +327,86 @@ def test_scaffold_titles_follow_config_and_never_overwrite(tmp_path):
     (d / "pendencias.md").write_text("mine\n")
     assert install.scaffold(d, cfg) == []
     assert (d / "pendencias.md").read_text() == "mine\n"
+
+
+# ------------------------------------------------------------------- --update
+
+def data_files(data: Path) -> dict[str, str]:
+    """Hashes of the data folder's tracked files (what --update must never touch)."""
+    names = git(data, "ls-files").splitlines()
+    return {n: hashlib.sha256((data / n).read_bytes()).hexdigest() for n in names}
+
+
+def test_gitignore_keeps_machine_files_out_of_the_first_commit(layout):
+    data, code = layout
+    (data / ".team").mkdir(parents=True)
+    (data / ".team" / "note.md").write_text("x")
+    real_install(layout)
+    tracked = git(data, "ls-files").splitlines()
+    assert not [t for t in tracked if t.startswith(("sec/", ".team/", ".venv/", ".claude/skills"))]
+    assert ".claude/settings.local.json" not in tracked
+
+
+def test_update_repairs_links_hooks_and_lock_without_touching_data(layout):
+    data, code = layout
+    real_install(layout)
+    before_files, before_log = data_files(data), git(data, "log", "--format=%H")
+    (code / ".git" / "hooks" / "pre-commit").unlink()
+    link = data / ".claude" / "skills" / "sec"
+    link.unlink()
+    os.symlink("/nonexistent/old/skill", link)                       # the repo "moved"
+    lock = data / ".claude" / "settings.local.json"
+    doc = json.loads(lock.read_text())
+    doc["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = 'python3 "/old/place/hooks/slack_guard.py" || exit 2'
+    lock.write_text(json.dumps(doc))
+    assert install(code, "--check").returncode == 1
+    r = install(code, "--update", "--yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert install(code, "--check").returncode == 0
+    assert data_files(data) == before_files and git(data, "log", "--format=%H") == before_log
+    assert git(data, "status", "--porcelain") == ""
+    again = install(code, "--update", "--yes")
+    assert again.returncode == 0 and "already at version" in again.stdout
+
+
+def test_update_needs_confirmation_to_change_an_existing_lock(layout):
+    data, code = layout
+    real_install(layout)
+    lock = data / ".claude" / "settings.local.json"
+    doc = json.loads(lock.read_text())
+    doc["permissions"]["deny"].remove("mcp__slack__slack_write_api_call")
+    lock.write_text(json.dumps(doc))
+    r = install(code, "--update")                                   # no --yes, no terminal
+    assert r.returncode == 2 and json.loads(lock.read_text()) == doc
+    assert install(code, "--update", "--yes").returncode == 0
+    assert install(code, "--check").returncode == 0
+
+
+def test_update_refuses_a_real_directory_in_place_of_the_link(layout):
+    data, code = layout
+    real_install(layout)
+    link = data / ".claude" / "skills" / "sec"
+    link.unlink()
+    link.mkdir()
+    assert install(code, "--update", "--yes").returncode == 2 and link.is_dir() and not link.is_symlink()
+
+
+@pytest.mark.parametrize("schema", [0, 9])
+def test_update_stops_on_a_schema_it_cannot_handle(layout, schema):
+    data, code = layout
+    real_install(layout)
+    toml = (data / "sec.toml").read_text().replace("schema = 1", f"schema = {schema}")
+    (data / "sec.toml").write_text(toml)
+    git(data, "commit", "-qam", "edit schema")
+    before = data_files(data)
+    r = install(code, "--update", "--yes")
+    assert r.returncode == 2 and ("no-migration" in r.stderr or "tool-too-old" in r.stderr), r.stderr
+    assert data_files(data) == before
+
+
+def test_update_without_an_install_and_bad_combinations(layout):
+    data, code = layout
+    assert install(code, "--update", "--yes").returncode == 2
+    assert install(code, "--update", "--check").returncode == 2
+    assert install(code, "--update", "--demo").returncode == 2
+    assert not (data / "sec.toml").exists()
