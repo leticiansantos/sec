@@ -27,6 +27,7 @@ def _convert(text, sections, today):
     doc = P.Doc.parse(text, sections)
     next_id = doc.next_id()
     owner = sub = None
+    in_done = False
     converted = skipped = 0
     for n, line in enumerate(lines):
         body = line.rstrip("\r\n")
@@ -35,6 +36,7 @@ def _convert(text, sections, today):
         if h:
             if len(h.group(1)) <= 2:
                 owner, sub = sections.owner_of(h.group(2)), None
+                in_done = sections.is_done_section(h.group(2))
             elif len(h.group(1)) == 3:
                 sub = h.group(2)
             continue
@@ -44,7 +46,7 @@ def _convert(text, sections, today):
         m = _LEGACY.match(struck.group(1) if struck else body)
         if not m:
             continue
-        done = bool(struck) or m.group(1) == "x"
+        done = bool(struck) or m.group(1) == "x" or in_done  # old-done section = done
         what = m.group(2).strip()
         if re.match(r"#\d+\b", what):  # a malformed canonical line: leave it for `check`
             continue
@@ -61,8 +63,8 @@ def _convert(text, sections, today):
 
 def read_seed(path: Path):
     pairs = []
-    for n, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        line = raw.split("#", 1)[0].strip()
+    for n, raw in enumerate(P.read_exact(path).splitlines(), 1):
+        line = re.sub(r"(^|\s)#(?!\d).*$", "", raw).strip()  # '#' comment unless it starts an id like #7
         if not line:
             continue
         m = re.fullmatch(r"#?(\d+)\s+#?(\d+)", line)
@@ -109,8 +111,8 @@ def _cmd_migrate(args) -> int:
     if args.seed and not seed.is_file():
         raise SecError("seed-not-found", f"seed file {seed.name} not found")
     pairs = read_seed(seed) if seed.is_file() else []
-    old = path.read_text(encoding="utf-8")
-    today = args.date or P._today(ctx.config)
+    old = P.read_exact(path)
+    today = P._date(args.date) if args.date else P._today(ctx.config)
     new, info = migrate_text(old, ctx.config, today, pairs)
     diff = "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
                                         "a/" + path.name, "b/" + path.name))

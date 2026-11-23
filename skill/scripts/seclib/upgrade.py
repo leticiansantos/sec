@@ -21,6 +21,7 @@ from typing import Callable
 
 from . import EXIT_OK, SecError, emit
 from . import config, gitops
+from .pending import read_exact
 
 TOOL_SCHEMA = 1
 MIGRATIONS: dict[int, Callable[[Callable[[str], str]], dict[str, str]]] = {}
@@ -50,7 +51,7 @@ def plan(data_dir: Path, current: int | None = None, target: int | None = None) 
     def text_of(rel: str) -> str:
         if rel in changes:
             return changes[rel][1]
-        return (data_dir / rel).read_text(encoding="utf-8")
+        return read_exact(data_dir / rel)
 
     for step in range(current, target):
         migrate = MIGRATIONS.get(step)
@@ -60,7 +61,7 @@ def plan(data_dir: Path, current: int | None = None, target: int | None = None) 
             if Path(rel).is_absolute() or ".." in Path(rel).parts:
                 raise SecError("no-migration", f"migration {step} returned an unsafe path")
             old = changes[rel][0] if rel in changes else (
-                (data_dir / rel).read_text(encoding="utf-8") if (data_dir / rel).exists() else "")
+                read_exact(data_dir / rel) if (data_dir / rel).exists() else "")
             changes[rel] = (old, new)
     if current != target:
         toml = text_of(config.CONFIG_NAME)

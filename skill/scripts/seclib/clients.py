@@ -9,9 +9,9 @@ from __future__ import annotations
 import difflib
 import re
 import unicodedata
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from . import EXIT_OK, emit, load_context
+from . import EXIT_OK, SecError, emit, load_context
 from . import pending as P
 
 _ROW = re.compile(r"^\|(.+)\|\s*$")
@@ -50,20 +50,44 @@ def _keys(row):
     return {_fold(row["name"]), _fold(row["slug"]), *(_fold(a) for a in row["aliases"])}
 
 
-def find(name: str, accounts_text: str):
-    """The index row whose name, slug or alias equals ``name`` (folded), or None."""
+def find_all(name: str, accounts_text: str):
+    """Every index row whose name, slug or alias equals ``name`` (folded)."""
     want = _fold(name)
-    return next((r for r in parse_accounts(accounts_text) if want in _keys(r)), None)
+    return [r for r in parse_accounts(accounts_text) if want in _keys(r)]
+
+
+def find(name: str, accounts_text: str):
+    """The single matching row; None if there is none or the name is ambiguous."""
+    rows = find_all(name, accounts_text)
+    return rows[0] if len(rows) == 1 else None
+
+
+def safe_path(file: str, clients_dir: str = "knowledge/clients") -> str:
+    """The index path, if it stays inside the clients dir (no ``..``, not absolute)."""
+    p = PurePosixPath(file)
+    base = PurePosixPath(clients_dir)
+    if p.is_absolute() or ".." in p.parts or not p.parts[: len(base.parts)] == base.parts:
+        raise SecError("invalid-path", "client file path in the index is outside the clients folder")
+    return file
 
 
 def resolve(name: str, accounts_text: str, clients_dir: str = "knowledge/clients") -> dict:
     """``{"slug", "name", "path", "exists"}``; ``exists`` = listed in the index.
 
     An unknown name gets the slug and path it would have, with ``exists`` False.
+    Raises ``invalid-name`` (name without letters or digits), ``ambiguous-client``
+    (an alias shared by 2+ accounts) or ``invalid-path`` (index path escapes the folder).
     """
-    row = find(name, accounts_text)
-    if row:
-        return {"slug": row["slug"], "name": row["name"], "path": row["file"], "exists": True}
+    if not slugify(name):
+        raise SecError("invalid-name", "client name has no letters or digits")
+    rows = find_all(name, accounts_text)
+    if len(rows) > 1:
+        raise SecError("ambiguous-client", "name matches more than one account",
+                       candidates=[r["name"] for r in rows])
+    if rows:
+        row = rows[0]
+        return {"slug": row["slug"], "name": row["name"],
+                "path": safe_path(row["file"], clients_dir), "exists": True}
     slug = slugify(name)
     return {"slug": slug, "name": name.strip(), "path": f"{clients_dir}/{slug}.md", "exists": False}
 
@@ -71,6 +95,8 @@ def resolve(name: str, accounts_text: str, clients_dir: str = "knowledge/clients
 def candidates(name: str, accounts_text: str, cutoff: float = 0.75):
     """Similar existing accounts for a name that did not resolve ("Acmee" -> Acme)."""
     want = _fold(name)
+    if len(want) < 3:
+        return []
     scored = []
     for row in parse_accounts(accounts_text):
         best = max(difflib.SequenceMatcher(None, want, k).ratio() for k in _keys(row))
@@ -123,20 +149,24 @@ def check_client(text: str):
 def _cmd_client(args) -> int:
     ctx = load_context(args.data)
     acc_path = ctx.path("accounts")
-    accounts = acc_path.read_text(encoding="utf-8") if acc_path.exists() else ""
+    accounts = P.read_exact(acc_path) if acc_path.exists() else ""
     clients_rel = ctx.config["paths"]["clients"]
-    found = find(args.name, accounts)
-    if not found:
-        emit({"client": None, "candidates": candidates(args.name, accounts)})
+    if not slugify(args.name):
+        raise SecError("invalid-name", "client name has no letters or digits")
+    rows = find_all(args.name, accounts)
+    if len(rows) != 1:  # unknown, or an alias shared by several accounts
+        emit({"client": None, "candidates": ([{"name": r["name"], "slug": r["slug"], "path": r["file"]}
+                                              for r in rows] or candidates(args.name, accounts))})
         return EXIT_OK
     info = resolve(args.name, accounts, clients_rel)
     path = Path(ctx.data_dir / info["path"])
     info["exists"] = path.is_file()
-    text = path.read_text(encoding="utf-8") if info["exists"] else ""
+    text = P.read_exact(path) if info["exists"] else ""
     pend = ctx.path("pending")
-    doc = P.parse(pend.read_text(encoding="utf-8") if pend.exists() else "", ctx.config)
+    doc = P.parse(P.read_exact(pend) if pend.exists() else "", ctx.config)
+    keys = _keys(rows[0])
     mine = [i.to_json() for i in doc.items
-            if not i.struck and not i.done and _fold(i.account) in _keys(found)]
+            if not i.struck and not i.done and _fold(i.account) in keys]
     emit({"client": info, "pending": mine, "log_head": log_head(text)})
     return EXIT_OK
 

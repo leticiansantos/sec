@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skill" / "scripts"))
-from seclib import clients  # noqa: E402
+from seclib import SecError, clients  # noqa: E402
 
 FIX = Path(__file__).resolve().parent / "fixtures" / "data"
 ACCOUNTS = (FIX / "knowledge" / "accounts.md").read_text(encoding="utf-8")
@@ -103,3 +103,42 @@ def test_cli_listed_but_file_missing(cli, tmp_path):
     (tmp_path / "datadir/knowledge/clients/globex.md").unlink()
     out = cli("client", "Globex")[1]
     assert out["client"]["exists"] is False and out["log_head"] == []
+
+
+def test_ambiguous_alias_is_not_resolved_to_the_first_match(cli, tmp_path):
+    acc = tmp_path / "datadir/knowledge/accounts.md"
+    acc.write_text(acc.read_text() + "| Acme Labs | acme-labs | ACME | knowledge/clients/acme-labs.md |\n")
+    code, out = cli("client", "ACME")
+    assert out["client"] is None and sorted(c["slug"] for c in out["candidates"]) == ["acme", "acme-labs"]
+    with pytest.raises(SecError) as e:
+        clients.resolve("ACME", acc.read_text())
+    assert e.value.code == "ambiguous-client"
+    assert clients.find("ACME", acc.read_text()) is None
+    assert cli("client", "acme corp")[1]["client"]["slug"] == "acme"
+
+
+def test_candidates_need_three_chars():
+    assert clients.candidates("Ac", ACCOUNTS) == [] and clients.candidates("", ACCOUNTS) == []
+
+
+@pytest.mark.parametrize("file", ["../secret.md", "/etc/passwd", "knowledge/clients/../../x.md",
+                                  "knowledge/other/acme.md"])
+def test_index_paths_must_stay_in_clients_dir(file):
+    idx = f"| Account | Slug | Aliases | File |\n|---|---|---|---|\n| Acme | acme |  | {file} |\n"
+    with pytest.raises(SecError) as e:
+        clients.resolve("Acme", idx)
+    assert e.value.code == "invalid-path"
+
+
+def test_cli_refuses_escaping_index_path(cli, tmp_path):
+    acc = tmp_path / "datadir/knowledge/accounts.md"
+    acc.write_text(acc.read_text().replace("knowledge/clients/acme.md", "../../outside.md"))
+    assert cli("client", "Acme") == (2, None)  # main() turns the SecError into exit 2
+
+
+@pytest.mark.parametrize("name", ["", "   ", "!!!", "—"])
+def test_name_without_slug_is_invalid(name, cli):
+    with pytest.raises(SecError) as e:
+        clients.resolve(name, ACCOUNTS)
+    assert e.value.code == "invalid-name"
+    assert cli("client", name) == (2, None)

@@ -26,6 +26,12 @@ _ITEM = re.compile(r"^- \[( |x)\] #(\d+) (\d{4}-\d{2}-\d{2}) \(([^)]*)\) \| (.*)
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
+def read_exact(path) -> str:
+    """UTF-8 text with line endings untouched (no universal-newline translation)."""
+    with open(path, encoding="utf-8", newline="") as fh:
+        return fh.read()
+
+
 class PendingError(Exception):
     pass
 
@@ -55,6 +61,9 @@ class Sections:
         if owner == USER:
             return t["user"].format(name=self.user_name)
         return t["partner"].format(display=dict(self.partners)[owner])
+
+    def is_done_section(self, heading_text: str) -> bool:
+        return any(heading_text == t["done"] for t in _TITLES.values())
 
     def owner_of(self, heading_text: str):
         for lang in _TITLES.values():
@@ -366,7 +375,7 @@ def _load(args, write=False):
     if write:
         _require_current_schema(ctx.config)
     path = ctx.path("pending")
-    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    text = read_exact(path) if path.exists() else ""
     return ctx, path, parse(text, ctx.config)
 
 
@@ -490,7 +499,7 @@ def _cmd_check(args):
 def activity_since(ctx, since: str):
     """(done, opened) as Item JSON: done on/after ``since``; created on/after ``since``."""
     path = ctx.path("pending")
-    doc = parse(path.read_text(encoding="utf-8") if path.exists() else "", ctx.config)
+    doc = parse(read_exact(path) if path.exists() else "", ctx.config)
     live = [i for i in doc.items if not i.struck]
     return ([i.to_json() for i in live if i.done_date and i.done_date >= since],
             [i.to_json() for i in live if i.date >= since])

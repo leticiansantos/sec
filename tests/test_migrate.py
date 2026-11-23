@@ -153,3 +153,37 @@ def test_cli_migrate_then_noop_and_check_and_undo_ready(cli):
 def test_cli_missing_explicit_seed(cli):
     code, _, err = cli("migrate", "--seed", "nope.txt")
     assert code == 2 and err["error"] == "seed-not-found"
+
+
+def test_crlf_file_stays_crlf_byte_for_byte(cli):
+    crlf = LEGACY.replace("\n", "\r\n").encode()
+    cli.path.write_bytes(crlf)
+    code, out, _ = cli("migrate", "--date", "2026-11-23")
+    assert code == 0 and out["changed"]
+    data = cli.path.read_bytes()
+    assert b"\r\n" in data and data.count(b"\n") == data.count(b"\r\n")
+    # untouched lines keep their CRLF bytes exactly
+    for line in (b"# Pend\xc3\xaancias\r\n", b"Notas livres no topo.\r\n", b"  - sub-bullet stays as is\r\n"):
+        assert line in data
+    assert cli("migrate")[1]["changed"] is False
+    assert cli.path.read_bytes() == data
+
+
+def test_done_section_legacy_lines_migrate_as_done():
+    text = "## Concluídas\n\n- Plain old item\n- [ ] Unchecked old item\n"
+    d = Doc.parse(run(text)[0], Sections.from_config(CFG))
+    assert [(i.done, i.done_date) for i in d.items] == [(True, "2026-11-23")] * 2
+    assert d.check() == []
+    en = Doc.parse(run("## Done\n- Old\n")[0], Sections.from_config(CFG))
+    assert en.items[0].done
+
+
+def test_seed_hash_ids_are_not_comments(tmp_path):
+    seed = tmp_path / "s.txt"
+    seed.write_text("#1 #7\n2 #8  # real comment\n3 9 #another\n# whole line\n")
+    assert migrate.read_seed(seed) == [(1, 7), (2, 8), (3, 9)]
+
+
+def test_cli_date_is_validated(cli):
+    code, _, err = cli("migrate", "--date", "yesterday")
+    assert code == 2 and err["error"] == "bad-date" and cli.path.read_text() == LEGACY
