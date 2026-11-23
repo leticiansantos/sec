@@ -1,8 +1,7 @@
 # Contracts: modules, owners, interfaces, formats
 
 Owner of this file: tech lead. Change it only through the tech lead (send the proposed diff).
-Source of truth for behaviour: `docs/architecture.md` Part A (A0–A11) and `docs/prd.md` (`AC-x.y`), which move into this repo in T19.
-Until then, the specs are in the data folder; read **Part A only**.
+Source of truth for behaviour: [`architecture.md`](architecture.md) (tool part, A0–A11), [`prd.md`](prd.md) (`AC-x.y`) and the backlog [`todo.md`](todo.md), all in this folder.
 
 ## 0. Ground rules (all roles)
 
