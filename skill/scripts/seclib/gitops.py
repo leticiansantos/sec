@@ -56,17 +56,27 @@ def _code_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
+_IDENT_CACHE: dict = {}
+
+
+def _identity_args(data):
+    """``-c user.*`` fallbacks when git has no identity; looked up once per data dir."""
+    key = str(data)
+    if key not in _IDENT_CACHE:
+        ident = []
+        for name, fallback in (("user.name", "sec"), ("user.email", "sec@localhost")):
+            got = subprocess.run(["git", "-C", key, "config", name],
+                                 capture_output=True, text=True).stdout.strip()
+            if not got:
+                ident += ["-c", f"{name}={fallback}"]
+        _IDENT_CACHE[key] = ident
+    return _IDENT_CACHE[key]
+
+
 def _git(data, *args, check=True, env=None):
-    cmd = ["git", "-C", str(data)]
-    ident = []
-    for key, fallback in (("user.name", "sec"), ("user.email", "sec@localhost")):
-        got = subprocess.run(["git", "-C", str(data), "config", key],
-                             capture_output=True, text=True).stdout.strip()
-        if not got:
-            ident += ["-c", f"{key}={fallback}"]
     full_env = {**os.environ, **(env or {})}
-    res = subprocess.run(cmd + ident + list(args), capture_output=True,
-                         text=True, env=full_env)
+    res = subprocess.run(["git", "-C", str(data), *_identity_args(data), *args],
+                         capture_output=True, text=True, env=full_env)
     if check and res.returncode != 0:
         raise GitOpsError(f"git {args[0]} failed: {res.stderr.strip() or res.stdout.strip()}")
     return res
