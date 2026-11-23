@@ -344,8 +344,20 @@ print(cfg.get("paths", {}).get(sys.argv[2], d.get(sys.argv[2], "")))' "$DATA/sec
 
 adopt_existing() {
   [ "${PEND_EXISTED:-0}" = 1 ] || return 0
-  local out changed
-  out=$(secd migrate --dry-run 2>/dev/null) || return 0
+  local out changed code msg
+  if ! out=$(secd migrate --dry-run 2>&1); then
+    # Never hide why adoption failed: the person must see it (nothing was written).
+    code=$(printf '%s' "$out" | json_get error 2>/dev/null || true)
+    msg=$(printf '%s' "$out" | json_get message 2>/dev/null || true)
+    [ -n "$code" ] || { code=migrate-failed; msg=$out; }
+    if [ "$ADOPT" = yes ]; then
+      die "não consegui adotar o pendencias.md ($code: $msg); nada foi alterado" \
+          "could not adopt pendencias.md ($code: $msg); nothing was changed"
+    fi
+    say "aviso: pendencias.md não adotado ($code: $msg); nada foi alterado" \
+        "warning: pendencias.md not adopted ($code: $msg); nothing was changed" >&2
+    return 0
+  fi
   changed=$(printf '%s' "$out" | json_get changed)
   [ "$changed" = True ] || return 0
   printf '%s' "$out" | json_get diff
