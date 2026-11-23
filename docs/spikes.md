@@ -13,7 +13,7 @@ Note: `--allowedTools` is variadic, so pass the prompt on stdin
 
 | # | Result | Verdict |
 |---|---|---|
-| S1 | Needs a human, see below | PENDING |
+| S1 | Pasted image gives no path; dragged file gives a path | PASS |
 | S3 | deny rule and hook both apply from the git root and from subfolders | PASS |
 | S4 | Session in a nested repo does not load the outer lock or skill; its own lock loads | PASS |
 | S5 | Symlinked skill is discovered and `${CLAUDE_SKILL_DIR}` resolves | PASS |
@@ -68,7 +68,10 @@ resolves to the link location, not the real path. Code must not assume
 
 Conclusion: link, don't copy.
 
-## S1: pasted vs dragged image (manual, human needed)
+## S1: pasted vs dragged image (manual)
+**Result (manual run by the first user, 2026-11-23): PASS for the current design.** A clipboard image pasted into the prompt gives no file path. A file dragged into the prompt gives its path. So a pasted image is stored as extracted text only, with the hint to drag the file or use `/sec print último`; a dragged file or `print último` saves the file to assets.
+
+Method used:
 Cannot be done in `-p`. Manual check for the lead:
 1. In a scratch folder (not the data folder), start `claude` interactively.
 2. Take a screenshot (Cmd+Ctrl+Shift+4 copies to clipboard) and paste with Ctrl+V.
