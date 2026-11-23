@@ -355,3 +355,35 @@ def test_tab_is_allowed_in_a_field(pend, data):
              "--what", "has\ttab", "--date", "2026-11-23")
     assert cp.returncode == 0, out(cp)
     assert sec(pend, data, "check").returncode == 0
+
+
+# ---- SKILL.md declares no external write tool (AC-11.1) -------------------------------
+
+SKILL_MD = SEC_PY.parent.parent / "SKILL.md"
+
+
+def test_skill_does_not_declare_write_tools():
+    skill = SKILL_MD
+    if not skill.exists():
+        pytest.skip("SKILL.md not merged yet (T11)")
+    text = skill.read_text(encoding="utf-8")
+    head = text.split("---")[1] if text.startswith("---") else ""
+    for line in head.splitlines():
+        if line.startswith("allowed-tools"):
+            for banned in ("slack_write", "slack_batch_write", "gmail_message_send", "gmail_draft",
+                           "calendar_event_create", "calendar_event_update", "calendar_event_delete",
+                           "docs_document_batch_update", "drive_file_create", "google_write_api_call",
+                           "mcp__isaac", "mcp__confluence__create", "mcp__confluence__update"):
+                assert banned not in line, f"SKILL.md allows {banned}"
+
+
+def test_skill_allowed_tools_are_read_only_externally():
+    if not SKILL_MD.exists():
+        pytest.skip("SKILL.md missing")
+    head = SKILL_MD.read_text(encoding="utf-8").split("---")[1]
+    line = next(l for l in head.splitlines() if l.startswith("allowed-tools"))
+    tools = [t.strip() for t in line.split(":", 1)[1].split(",")]
+    external = [t for t in tools if t.startswith("mcp__")]
+    assert external, "expected the read-only MCP tools to be listed"
+    for tool in external:
+        assert not any(w in tool for w in ("write", "send", "create", "update", "delete", "batch_update")), tool
