@@ -1,0 +1,476 @@
+#!/usr/bin/env bash
+# install.sh: set up (or verify) the /sec assistant on this machine.
+#
+#   install.sh [--data DIR] [--demo] [--check] [options]
+#
+# Safe to run again: a second run changes nothing and only reports. It never
+# overwrites data files, never adds a git remote and never pushes.
+#
+#   --data DIR          data folder (default: the parent of this repo)
+#   --demo              synthetic data and example values, no questions, and the
+#                       pointer file ~/.config/sec/path is left alone
+#   --check             only verify (config, hooks, skill link, lock, remotes); exit 1
+#                       if anything differs. Writes nothing.
+#   --yes               answer yes to confirmations (needed when not on a terminal)
+#   --adopt | --no-adopt   number an existing pendencias.md (default: ask)
+#   --skip-venv         do not create .venv or install pytest
+#   --skip-tests        do not run pytest
+#   --name N --slack-user U --dm-channel D --language pt-BR|en --timezone TZ
+#   --prefix P --doc-id ID --partner KEY:DISPLAY[:ROLE]   answers for the config questions
+#   -h, --help          this text
+#
+# Exit codes: 0 ok, 1 a check or the tests failed, 2 usage or environment error.
+set -euo pipefail
+
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+SEC_PY_REL=skill/scripts/sec.py
+
+DATA=""
+DEMO=0
+CHECK=0
+YES=0
+ADOPT=""
+SKIP_VENV=0
+SKIP_TESTS=0
+NAME=""
+SLACK_USER=""
+DM_CHANNEL=""
+LANGUAGE=""
+TIMEZONE=""
+PREFIX=""
+DOC_ID=""
+PARTNERS=()
+LANG_SEC=pt-BR
+PY=""
+FAILS=0
+
+# ------------------------------------------------------------------ helpers
+
+say() { # say "texto pt-BR" "text en"
+  if [ "$LANG_SEC" = en ]; then printf '%s\n' "$2"; else printf '%s\n' "$1"; fi
+}
+
+die() { # die "pt" "en"
+  if [ "$LANG_SEC" = en ]; then printf 'install: %s\n' "$2" >&2; else printf 'install: %s\n' "$1" >&2; fi
+  exit 2
+}
+
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
+
+confirm() { # confirm "pt" "en": 0 = yes
+  [ "$YES" = 1 ] && return 0
+  [ -t 0 ] || return 1
+  local reply
+  if [ "$LANG_SEC" = en ]; then printf '%s [y/N] ' "$2"; else printf '%s [s/N] ' "$1"; fi
+  read -r reply || return 1
+  case $reply in [sSyY]*) return 0 ;; *) return 1 ;; esac
+}
+
+ask() { # ask VAR "pt" "en" default: keep a value given as an option, else ask
+  local var=$1 current default=$4 reply
+  current=${!var:-}
+  [ -n "$current" ] && return 0
+  if [ "$DEMO" = 1 ]; then printf -v "$var" '%s' "$default"; return 0; fi
+  if [ ! -t 0 ]; then
+    [ -n "$default" ] && { printf -v "$var" '%s' "$default"; return 0; }
+    die "valor obrigatório ausente: $var (use as opções ou rode num terminal)" \
+        "missing required value: $var (use the options or run on a terminal)"
+  fi
+  if [ "$LANG_SEC" = en ]; then printf '%s%s: ' "$3" "${default:+ [$default]}"; else printf '%s%s: ' "$2" "${default:+ [$default]}"; fi
+  read -r reply || reply=""
+  printf -v "$var" '%s' "${reply:-$default}"
+  [ -n "${!var}" ] || die "valor obrigatório: $var" "required value: $var"
+}
+
+find_python() {
+  local c
+  for c in python3 python3.14 python3.13 python3.12 python3.11; do
+    if command -v "$c" >/dev/null 2>&1 &&
+       "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+      PY=$(command -v "$c")
+      return 0
+    fi
+  done
+  return 1
+}
+
+sec() { "$PY" "$REPO/$SEC_PY_REL" "$@"; }
+secd() { sec --data "$DATA" "$@"; }
+
+json_get() { # json_get KEY < json
+  "$PY" -c 'import json, sys
+v = json.load(sys.stdin).get(sys.argv[1])
+print("" if v is None else v)' "$1"
+}
+
+relpath() { "$PY" -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$1" "$2"; }
+
+gitd() { # git in the data folder, with a fallback identity only when none is set
+  local args=()
+  [ -n "$(git -C "$DATA" config user.name 2>/dev/null || true)" ] || args+=(-c user.name=sec)
+  [ -n "$(git -C "$DATA" config user.email 2>/dev/null || true)" ] || args+=(-c user.email=sec@localhost)
+  git -C "$DATA" ${args[@]+"${args[@]}"} "$@"
+}
+
+config_language() {
+  "$PY" -c 'import sys, tomllib
+with open(sys.argv[1], "rb") as fh:
+    print(tomllib.load(fh).get("user", {}).get("language", "pt-BR"))' "$DATA/sec.toml" 2>/dev/null || echo pt-BR
+}
+
+code_hooks_dir() { # <git common dir>/hooks of the code repo, absolute
+  local common
+  common=$(git -C "$REPO" rev-parse --git-common-dir)
+  case $common in /*) ;; *) common=$REPO/$common ;; esac
+  common=$(cd "$common" && pwd -P)
+  printf '%s/hooks\n' "$common"
+}
+
+DATA_PREPUSH_MARK="sec: the data repository never pushes"
+
+# -------------------------------------------------------------------- steps
+
+check_env() {
+  find_python || die "python3 >= 3.11 não encontrado" "python3 >= 3.11 not found"
+  command -v git >/dev/null 2>&1 || die "git não encontrado" "git not found"
+  if ! command -v claude >/dev/null 2>&1; then
+    say "aviso: o comando 'claude' não está no PATH (instale o Claude Code para usar /sec)." \
+        "warning: 'claude' is not on PATH (install Claude Code to use /sec)."
+  fi
+}
+
+resolve_data() {
+  [ -n "$DATA" ] || DATA=$(dirname "$REPO")
+  case $DATA in /*) ;; *) DATA=$PWD/$DATA ;; esac
+  case $DATA in "~"*) DATA=$HOME${DATA#"~"} ;; esac
+  if [ -d "$DATA" ]; then DATA=$(cd "$DATA" && pwd -P); fi
+  case $DATA/ in "$REPO"/*) die "a pasta de dados não pode ficar dentro do repositório de código" \
+                                 "the data folder must not be inside the code repository" ;; esac
+}
+
+setup_code_repo() {
+  if ! git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1; then
+    git -C "$REPO" init -q -b main
+    say "repositório de código: git init" "code repo: git init"
+  fi
+  chmod +x "$REPO/hooks/pre-commit" "$REPO/hooks/pre-push" "$REPO/hooks/leak_guard.py" \
+           "$REPO/hooks/slack_guard.py"
+  local hooks h link target
+  hooks=$(code_hooks_dir)
+  mkdir -p "$hooks"
+  for h in pre-commit pre-push; do
+    link=$hooks/$h
+    target=$(relpath "$REPO/hooks/$h" "$hooks")
+    if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
+      continue
+    elif [ -L "$link" ] && [ "$(basename "$(dirname "$(readlink "$link")")")" = hooks ]; then
+      ln -sfn "$target" "$link"   # our link, repo was moved
+    elif [ -e "$link" ] || [ -L "$link" ]; then
+      die "já existe um hook $h diferente em $hooks; mova-o e rode de novo" \
+          "a different $h hook already exists in $hooks; move it away and run again"
+    else
+      ln -s "$target" "$link"
+    fi
+    say "hook instalado: $h" "hook installed: $h"
+  done
+}
+
+setup_venv() {
+  [ "$SKIP_VENV" = 0 ] || return 0
+  if [ ! -x "$REPO/.venv/bin/python" ]; then
+    "$PY" -m venv "$REPO/.venv"
+  fi
+  if ! "$REPO/.venv/bin/python" -c 'import pytest' 2>/dev/null; then
+    "$REPO/.venv/bin/pip" install -q pytest
+  fi
+  if [ "$SKIP_TESTS" = 0 ]; then
+    say "rodando os testes..." "running the tests..."
+    (cd "$REPO" && .venv/bin/pytest -q) || {
+      say "os testes falharam; nada mais foi instalado." "tests failed; nothing else was installed."
+      exit 1
+    }
+  fi
+}
+
+setup_config() {
+  if [ -f "$DATA/sec.toml" ]; then
+    LANG_SEC=$(config_language)
+    return 0
+  fi
+  if [ "$DEMO" = 1 ]; then
+    if [ -n "$(ls -A "$DATA" 2>/dev/null)" ]; then
+      die "--demo precisa de uma pasta de dados vazia ou nova" "--demo needs an empty or new data folder"
+    fi
+    cp -R "$REPO/tests/fixtures/data/." "$DATA/"
+    say "dados de demonstração copiados (sintéticos)" "demo data copied (synthetic)"
+    LANG_SEC=$(config_language)
+    return 0
+  fi
+  ask LANGUAGE "Idioma (pt-BR ou en)" "Language (pt-BR or en)" pt-BR
+  LANG_SEC=$LANGUAGE
+  ask NAME "Seu nome" "Your name" ""
+  ask SLACK_USER "Seu ID de usuário do Slack (começa com U)" "Your Slack user ID (starts with U)" ""
+  ask DM_CHANNEL "ID do canal do seu DM consigo mesma (começa com D)" "ID of your DM with yourself (starts with D)" ""
+  ask TIMEZONE "Fuso horário" "Time zone" America/Sao_Paulo
+  ask PREFIX "Prefixo das notas no Slack" "Slack note prefix" sec
+  if [ ${#PARTNERS[@]} -eq 0 ] && [ -t 0 ]; then
+    local reply
+    while :; do
+      if [ "$LANG_SEC" = en ]; then printf 'Partner (KEY:DISPLAY[:ROLE], empty to finish): '; else printf 'Parceiro (CHAVE:NOME[:PAPEL], vazio para terminar): '; fi
+      read -r reply || reply=""
+      [ -n "$reply" ] || break
+      PARTNERS+=("$reply")
+    done
+  fi
+  local args=(--name "$NAME" --slack-user "$SLACK_USER" --dm-channel "$DM_CHANNEL"
+              --timezone "$TIMEZONE" --language "$LANGUAGE" --prefix "$PREFIX" --doc-id "$DOC_ID")
+  local p
+  for p in ${PARTNERS[@]+"${PARTNERS[@]}"}; do args+=(--partner "$p"); done
+  secd config init "${args[@]}" >/dev/null || die "configuração inválida (veja a mensagem acima)" \
+                                                  "invalid configuration (see the message above)"
+  secd config check >/dev/null || die "sec.toml com problemas" "sec.toml has problems"
+  say "sec.toml criado" "sec.toml created"
+}
+
+write_pointer() {
+  [ "$DEMO" = 0 ] || return 0
+  local ptr=$HOME/.config/sec/path
+  if [ -f "$ptr" ] && [ "$(cat "$ptr")" = "$DATA" ]; then return 0; fi
+  mkdir -p "$(dirname "$ptr")"
+  printf '%s\n' "$DATA" >"$ptr"
+  say "ponteiro gravado em ~/.config/sec/path" "pointer written to ~/.config/sec/path"
+}
+
+ensure_gitignore() { # prints 1 when .gitignore changed
+  local gi=$DATA/.gitignore line changed=0 rel
+  [ -f "$gi" ] || { : >"$gi"; changed=1; }
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    grep -qxF -- "$line" "$gi" || { printf '%s\n' "$line" >>"$gi"; changed=1; }
+  done <"$REPO/templates/gitignore-data"
+  case $REPO/ in
+    "$DATA"/*)
+      rel=$(relpath "$REPO" "$DATA")/
+      grep -qxF -- "$rel" "$gi" || { printf '%s\n' "$rel" >>"$gi"; changed=1; }
+      ;;
+  esac
+  echo "$changed"
+}
+
+setup_data() {
+  local fresh=0 changed created
+  if [ ! -e "$DATA/.git" ]; then
+    git -C "$DATA" init -q -b main
+    fresh=1
+    say "pasta de dados: git init" "data folder: git init"
+  fi
+  if [ -n "$(git -C "$DATA" remote)" ]; then
+    die "a pasta de dados tem um remote git; o sec nunca envia dados. Remova-o." \
+        "the data folder has a git remote; sec never pushes data. Remove it."
+  fi
+  local hook=$DATA/.git/hooks/pre-push
+  if [ -e "$hook" ] && ! grep -qF "$DATA_PREPUSH_MARK" "$hook"; then
+    die "já existe um pre-push diferente na pasta de dados" "a different pre-push already exists in the data folder"
+  fi
+  if [ ! -x "$hook" ] || ! grep -qF "$DATA_PREPUSH_MARK" "$hook"; then
+    printf '#!/bin/sh\necho "%s" >&2\nexit 1\n' "$DATA_PREPUSH_MARK" >"$hook"
+    chmod +x "$hook"
+  fi
+  changed=$(ensure_gitignore)
+  local pend_before=0
+  [ -f "$DATA/$(sec_path pending)" ] && pend_before=1
+  created=$(secd scaffold | "$PY" -c 'import json, sys; print("\n".join(json.load(sys.stdin)["created"]))')
+  if [ "$fresh" = 1 ] || ! gitd rev-parse --verify -q HEAD >/dev/null; then
+    gitd add -A
+    gitd commit -q -m "chore: install sec"
+    say "primeiro commit na pasta de dados" "first commit in the data folder"
+  elif [ "$changed" = 1 ] || [ -n "$created" ]; then
+    local files=(.gitignore) f
+    while IFS= read -r f; do [ -n "$f" ] && files+=("$f"); done <<<"$created"
+    gitd add -- "${files[@]}"
+    gitd commit -q -m "chore: update sec install files" -- "${files[@]}"
+  fi
+  PEND_EXISTED=$pend_before
+}
+
+sec_path() { # sec_path KEY: a [paths] entry from the config
+  "$PY" -c 'import sys, tomllib
+with open(sys.argv[1], "rb") as fh:
+    cfg = tomllib.load(fh)
+d = {"pending": "pendencias.md"}
+print(cfg.get("paths", {}).get(sys.argv[2], d.get(sys.argv[2], "")))' "$DATA/sec.toml" "$1"
+}
+
+adopt_existing() {
+  [ "${PEND_EXISTED:-0}" = 1 ] || return 0
+  local out changed
+  out=$(secd migrate --dry-run 2>/dev/null) || return 0
+  changed=$(printf '%s' "$out" | json_get changed)
+  [ "$changed" = True ] || return 0
+  printf '%s' "$out" | json_get diff
+  if [ "$ADOPT" = yes ] || { [ -z "$ADOPT" ] && confirm "Adotar o pendencias.md existente (numerar itens)?" "Adopt the existing pendencias.md (number the items)?"; }; then
+    secd migrate >/dev/null
+    secd commit "sec: migração" >/dev/null
+    ADOPTED=1
+    say "pendências numeradas e commitadas" "pending items numbered and committed"
+  else
+    say "pendencias.md existente mantido como está" "existing pendencias.md left as it is"
+  fi
+}
+
+setup_link() {
+  local dir=$DATA/.claude/skills link target
+  link=$dir/sec
+  mkdir -p "$dir"
+  if [ -L "$link" ] && [ "$(cd "$link" 2>/dev/null && pwd -P)" = "$REPO/skill" ]; then return 0; fi
+  if [ -e "$link" ] || [ -L "$link" ]; then
+    die "já existe outro skill 'sec' em $link; remova-o ou ajuste-o" \
+        "another 'sec' skill already exists at $link; remove or fix it"
+  fi
+  case $REPO/ in
+    "$DATA"/*) target=$(relpath "$REPO/skill" "$dir") ;;
+    *) target=$REPO/skill ;;
+  esac
+  ln -s "$target" "$link"
+  say "skill ligado: $link" "skill linked: $link"
+}
+
+setup_lock() {
+  local out changed lockfile
+  out=$(secd lock apply)
+  changed=$(printf '%s' "$out" | json_get changed)
+  [ "$changed" = True ] || return 0
+  lockfile=$(printf '%s' "$out" | json_get path)
+  if [ -f "$lockfile" ]; then
+    say "A trava existente será mesclada (só permissions.deny e hooks.PreToolUse). Diferença:" \
+        "The existing lock file will be merged (only permissions.deny and hooks.PreToolUse). Diff:"
+    printf '%s' "$out" | json_get diff
+    confirm "Aplicar?" "Apply?" || die "trava não aplicada" "lock not applied"
+  fi
+  secd lock apply --write >/dev/null
+  say "trava gravada em $lockfile" "lock written to $lockfile"
+}
+
+run_selftest() {
+  if [ "${PEND_EXISTED:-0}" = 1 ] && [ "${ADOPTED:-0}" = 0 ]; then
+    say "teste ponta a ponta pulado: o pendencias.md existente não foi adotado." \
+        "end-to-end test skipped: the existing pendencias.md was not adopted."
+    return 0
+  fi
+  if ! secd check >/dev/null 2>&1; then
+    say "teste ponta a ponta pulado: pendencias.md ainda não está no formato (adote-o)." \
+        "end-to-end test skipped: pendencias.md is not in the tool's format yet (adopt it)."
+    return 0
+  fi
+  local out
+  out=$(secd selftest) || {
+    say "o teste ponta a ponta falhou: $out" "the end-to-end test failed: $out"
+    exit 1
+  }
+  say "teste ponta a ponta ok" "end-to-end test ok"
+}
+
+# -------------------------------------------------------------------- check
+
+ok() { printf 'ok    %s\n' "$1"; }
+fail() { printf 'FAIL  %s\n' "$1"; FAILS=$((FAILS + 1)); }
+
+run_check() {
+  local hooks h link
+  ok "python $("$PY" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+  if [ -f "$DATA/sec.toml" ] && secd config check >/dev/null 2>&1; then
+    ok "config"
+    LANG_SEC=$(config_language)
+  else
+    fail "config: $DATA/sec.toml missing or invalid"
+  fi
+  if hooks=$(code_hooks_dir 2>/dev/null); then
+    for h in pre-commit pre-push; do
+      link=$hooks/$h
+      if [ -L "$link" ] && [ -x "$link" ] && [ "$(cd "$(dirname "$link")" && cd "$(dirname "$(readlink "$link")")" && pwd -P)" = "$REPO/hooks" ]; then
+        ok "code repo hook $h"
+      else
+        fail "code repo hook $h missing, not ours or not executable"
+      fi
+    done
+  else
+    fail "code repo is not a git repository"
+  fi
+  if [ -d "$DATA/.git" ]; then
+    if [ -z "$(git -C "$DATA" remote)" ]; then ok "data repo has no remote"; else fail "data repo has a remote"; fi
+    if [ -x "$DATA/.git/hooks/pre-push" ] && grep -qF "$DATA_PREPUSH_MARK" "$DATA/.git/hooks/pre-push"; then
+      ok "data repo pre-push blocks pushes"
+    else
+      fail "data repo pre-push missing or not executable"
+    fi
+  else
+    fail "data folder is not a git repository"
+  fi
+  local link_path=$DATA/.claude/skills/sec
+  if [ -L "$link_path" ] && [ "$(cd "$link_path" 2>/dev/null && pwd -P)" = "$REPO/skill" ]; then
+    ok "skill link"
+  else
+    fail "skill link missing or points elsewhere"
+  fi
+  if [ -f "$DATA/sec.toml" ] && secd lock check >/dev/null 2>&1; then ok "lock"; else fail "lock missing or different from the template"; fi
+  if [ "$DEMO" = 1 ]; then
+    :
+  elif [ -f "$HOME/.config/sec/path" ] && [ "$(cat "$HOME/.config/sec/path")" = "$DATA" ]; then
+    ok "pointer file"
+  else
+    fail "pointer file ~/.config/sec/path missing or different"
+  fi
+  [ "$FAILS" = 0 ]
+}
+
+# --------------------------------------------------------------------- main
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --data) [ $# -ge 2 ] || die "--data precisa de um valor" "--data needs a value"; DATA=$2; shift ;;
+    --demo) DEMO=1 ;;
+    --check) CHECK=1 ;;
+    --yes) YES=1 ;;
+    --adopt) ADOPT=yes ;;
+    --no-adopt) ADOPT=no ;;
+    --skip-venv) SKIP_VENV=1 ;;
+    --skip-tests) SKIP_TESTS=1 ;;
+    --name|--slack-user|--dm-channel|--language|--timezone|--prefix|--doc-id|--partner)
+      [ $# -ge 2 ] || die "$1 precisa de um valor" "$1 needs a value"
+      case $1 in
+        --name) NAME=$2 ;; --slack-user) SLACK_USER=$2 ;; --dm-channel) DM_CHANNEL=$2 ;;
+        --language) LANGUAGE=$2 ;; --timezone) TIMEZONE=$2 ;; --prefix) PREFIX=$2 ;;
+        --doc-id) DOC_ID=$2 ;; --partner) PARTNERS+=("$2") ;;
+      esac
+      shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "opção desconhecida: $1" "unknown option: $1" ;;
+  esac
+  shift
+done
+[ -z "$LANGUAGE" ] || LANG_SEC=$LANGUAGE
+
+check_env
+if [ "$DEMO" = 1 ] && [ -z "$DATA" ]; then DATA=${TMPDIR:-/tmp}/sec-demo; fi
+resolve_data
+
+if [ "$CHECK" = 1 ]; then
+  run_check && exit 0
+  say "$FAILS verificação(ões) falharam." "$FAILS check(s) failed."
+  exit 1
+fi
+
+mkdir -p "$DATA"
+DATA=$(cd "$DATA" && pwd -P)
+PEND_EXISTED=0
+ADOPTED=0
+setup_code_repo
+setup_venv
+setup_config
+write_pointer
+setup_data
+adopt_existing
+setup_link
+setup_lock
+run_selftest
+say "Pronto. Abra o 'claude' em $DATA e use /sec." "Done. Open 'claude' in $DATA and use /sec."
