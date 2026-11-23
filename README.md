@@ -123,7 +123,7 @@ Your personal data must never reach this repo. Two git hooks run the guard (`hoo
 - `pre-commit` scans what you are about to commit;
 - `pre-push` refuses unless `SEC_ALLOW_PUSH=1` is set for that push, then scans every commit that would leave (diffs and messages).
 
-It rejects files outside the allowed folders, binaries other than `tests/fixtures/synthetic-*` images, files over 200 KB, Slack IDs, e-mails outside `example.com` and `example.org`, long document IDs, and your own values (name, IDs, partners, customer names), which it reads from your data folder at run time and never stores. There is no ignore option; fix the file. Run it by hand with `python3 skill/scripts/sec.py leakcheck [--history]`.
+It rejects files outside the allowed folders, binaries other than `tests/fixtures/synthetic-*` images, files over 200 KB, Slack IDs, e-mails outside `example.com` and `example.org`, long document IDs, and your own values (name, IDs, partners, customer names), which it reads from your data folder at run time and never stores. There is no ignore option; fix the file. Never commit or push with `--no-verify`: it skips this guard and the secret scan, which are the last line of defence before your data leaves your computer. Run it by hand with `python3 skill/scripts/sec.py leakcheck [--history]`.
 
 If git has a global `core.hooksPath` (for example a company-wide hook set), the guard works with it: the global hooks call the repo hooks, or the guard calls them.
 
