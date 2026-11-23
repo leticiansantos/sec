@@ -136,11 +136,14 @@ def _parse_item(text: str):
     return item
 
 
+_CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")  # every control char except tab
+
+
 def _validate_fields(**fields):
-    """Refuse values that would break the line format: newline or the ' | ' separator."""
+    """Refuse values that would break the line format: control chars or ' | '."""
     for name, value in fields.items():
-        if isinstance(value, str) and ("\n" in value or "\r" in value or " | " in value):
-            raise SecError("invalid-field", f"field '{name}' contains a newline or ' | '")
+        if isinstance(value, str) and (_CONTROL.search(value) or " | " in value):
+            raise SecError("invalid-field", f"field '{name}' contains a control character or ' | '")
 
 
 class Doc:

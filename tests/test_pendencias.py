@@ -307,3 +307,17 @@ def test_invalid_field_refused_and_file_unchanged(cli, bad):
         code, _, err = cli(*argv)
         assert code == 2 and err["error"] == "invalid-field"
     assert cli.path.read_text() == before
+
+
+@pytest.mark.parametrize("ch", ["\x00", "\x01", "\x0b", "\x0c", "\x1b", "\x1f", "\x7f", "\r", "\n"])
+def test_library_refuses_control_chars_but_allows_tab(ch):
+    from seclib import SecError
+    d = doc()
+    with pytest.raises(SecError) as e:
+        d.add("user", "2026-11-23", "A", "Acme", f"a{ch}b")
+    assert e.value.code == "invalid-field"
+    with pytest.raises(SecError):
+        d.edit(1, context=f"x{ch}")
+    assert d.render() == TEXT
+    d.add("user", "2026-11-23", "A", "Acme", "a\tb")
+    assert "a\tb" in d.render()
