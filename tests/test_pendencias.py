@@ -321,3 +321,13 @@ def test_library_refuses_control_chars_but_allows_tab(ch):
     assert d.render() == TEXT
     d.add("user", "2026-11-23", "A", "Acme", "a\tb")
     assert "a\tb" in d.render()
+
+
+def test_cli_crlf_file_keeps_crlf_bytes(cli):
+    crlf = TEXT.replace("\n", "\r\n").encode()
+    cli.path.write_bytes(crlf)
+    assert cli("done", "1", "--date", "2026-11-23")[0] == 0
+    after = cli.path.read_bytes()
+    assert after.count(b"\n") == after.count(b"\r\n")
+    cli("reopen", "1")
+    assert cli.path.read_bytes() == crlf
