@@ -71,15 +71,21 @@ def run_py(script: Path, *args: str, stdin: str | bytes | None = "", env: dict |
                           capture_output=True, env=full, cwd=cwd, timeout=60)
 
 
+def _text(value) -> str:
+    if value is None:
+        return ""
+    return value if isinstance(value, str) else value.decode("utf-8", "replace")
+
+
 def out(cp: subprocess.CompletedProcess) -> str:
-    return (cp.stdout or b"").decode("utf-8", "replace") + (cp.stderr or b"").decode("utf-8", "replace")
+    return _text(cp.stdout) + _text(cp.stderr)
 
 
 def is_denied(cp: subprocess.CompletedProcess) -> bool:
     """A PreToolUse hook denies by exit 2 or by a JSON ``permissionDecision: deny`` on stdout."""
     if cp.returncode == 2:
         return True
-    text = (cp.stdout or b"").decode("utf-8", "replace").strip()
+    text = _text(cp.stdout).strip()
     if text:
         try:
             doc = json.loads(text)

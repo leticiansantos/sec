@@ -146,7 +146,7 @@ def test_slack_filter_bad_input_is_a_clean_error_not_a_crash(slack_cmd, data, co
     assert "Traceback" not in out(cp), out(cp)
     assert cp.returncode in (0, 2), out(cp)
     if cp.returncode == 2:
-        json.loads(cp.stderr.strip().splitlines()[-1])  # structured error on stderr
+        json.loads(cp.stderr)  # structured (multi-line) error on stderr
 
 
 def test_privacy_summarized_response_is_flagged_not_recovered(slack_cmd, data):
@@ -330,7 +330,6 @@ def test_state_clean_removes_only_state_tmp(run_sec, data):
 CONTROL = ["\x00", "\x01", "\x07", "\x08", "\x0b", "\x0c", "\x1b", "\x7f"]
 
 
-@pytest.mark.xfail(strict=False, reason="control-char refusal not shipped yet (core-dev, CONTRACTS 5.1)")
 @pytest.mark.parametrize("ch", CONTROL)
 def test_library_add_refuses_control_chars(data, ch):
     """A NUL cannot travel through argv, so this goes through the library directly."""
@@ -342,7 +341,6 @@ def test_library_add_refuses_control_chars(data, ch):
     assert exc.value.code == "invalid-field"
 
 
-@pytest.mark.xfail(strict=False, reason="control-char refusal not shipped yet (core-dev, CONTRACTS 5.1)")
 @pytest.mark.parametrize("ch", [c for c in CONTROL if c != "\x00"])
 def test_cli_add_refuses_control_chars(pend, data, ch):
     before = (data / "pendencias.md").read_bytes()
