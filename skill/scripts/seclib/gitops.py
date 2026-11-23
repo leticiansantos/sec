@@ -11,6 +11,8 @@ import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from . import SecError, EXIT_OK, emit, load_context
+
 PREFIX = "sec:"
 MANUAL_SUBJECT = "chore: manual edits before sec"
 UNDO_SUBJECT = "sec: undo"
@@ -18,16 +20,21 @@ _SEP = "\x1f"
 _REC = "\x1e"
 
 
-class GitOpsError(Exception):
-    """Base class: the operation was refused and nothing was changed."""
+class GitOpsError(SecError):
+    """The operation was refused (or git failed) and nothing was changed."""
+
+    def __init__(self, message, code="git-error", **details):
+        super().__init__(code, message, **details)
 
 
 class UnsafeDataDir(GitOpsError):
-    pass
+    def __init__(self, message):
+        super().__init__(message, "data-dir-unsafe")
 
 
 class NothingToUndo(GitOpsError):
-    pass
+    def __init__(self, message="no sec: commit to undo"):
+        super().__init__(message, "nothing-to-undo")
 
 
 class ManualEditConflict(GitOpsError):
@@ -35,11 +42,13 @@ class ManualEditConflict(GitOpsError):
 
     def __init__(self, files):
         self.files = sorted(files)
-        super().__init__("manual edits in: " + ", ".join(self.files))
+        super().__init__("manual edits in files touched by the last sec: commit",
+                         "undo-manual-edits", files=self.files)
 
 
 class RevertConflict(GitOpsError):
-    pass
+    def __init__(self, message):
+        super().__init__(message, "undo-conflict")
 
 
 def _code_root() -> Path:
@@ -156,6 +165,19 @@ def _files_of(data, sha):
     return [f for f in out.split("\0") if f]
 
 
+def _hand_committed(data, sha, touched):
+    """Files in ``touched`` changed by non-``sec:`` commits made after ``sha``."""
+    out = _git(data, "log", f"{sha}..HEAD", f"--format={_REC}%s", "--name-only", "-z").stdout
+    hit = set()
+    for rec in out.split(_REC):
+        subject, _, files = rec.partition("\n")
+        subject = subject.strip("\0")
+        if not rec.strip("\0\n") or subject.startswith(PREFIX):
+            continue
+        hit |= touched & {f for f in files.replace("\0", "\n").splitlines() if f}
+    return hit
+
+
 def undo(data, force=False, code_root=None):
     """Revert the newest un-reverted ``sec:`` commit. Returns (undo_sha, reverted_subject).
 
@@ -168,7 +190,7 @@ def undo(data, force=False, code_root=None):
         raise NothingToUndo("no sec: commit to undo")
     sha, subject = target
     touched = set(_files_of(data, sha))
-    overlap = touched & set(_dirty(data))
+    overlap = (touched & set(_dirty(data))) | _hand_committed(data, sha, touched)
     if overlap and not force:
         raise ManualEditConflict(overlap)
     if overlap:  # user confirmed: keep their hand edits in history, then revert
@@ -182,6 +204,13 @@ def undo(data, force=False, code_root=None):
     detail = subject[len(PREFIX):].strip()
     _git(data, "commit", "-q", "-m", f"{UNDO_SUBJECT} {detail}", "-m", f"Reverts {sha}")
     return _git(data, "rev-parse", "HEAD").stdout.strip(), subject
+
+
+def last_commit(data, code_root=None):
+    """(sha, subject) of the newest ``sec:`` commit, or None."""
+    data = check_data_dir(data, code_root)
+    first = next(_sec_commits(data), None)
+    return (first[0], first[1]) if first else None
 
 
 def diff_last(data, code_root=None) -> str:
@@ -214,3 +243,74 @@ def week(data, now=None, days=7, code_root=None):
             items.append({"sha": sha, "date": date, "subject": subject,
                           "files": [f for f in files.splitlines() if f]})
     return items
+
+
+# ---------------------------------------------------------------- CLI
+def _parse_day(text):
+    try:
+        return datetime.strptime(text, "%Y-%m-%d").astimezone()
+    except ValueError as exc:
+        raise SecError("bad-date", f"expected YYYY-MM-DD, got {text!r}") from exc
+
+
+def _cmd_commit(args) -> int:
+    data = load_context(args.data).data_dir
+    # Hand edits are separated by `snapshot` BEFORE the write; at this point the
+    # tree already holds the tool's change, so a snapshot here would swallow it.
+    pre = commit_manual(data) if args.pre_snapshot else None
+    sha = commit(data, args.message)
+    files = _files_of(data, sha) if sha else []
+    emit({"commit": sha, "files": files, "pre_commit": pre})
+    return EXIT_OK
+
+
+def _cmd_snapshot(args) -> int:
+    emit({"pre_commit": commit_manual(load_context(args.data).data_dir)})
+    return EXIT_OK
+
+
+def _cmd_undo(args) -> int:
+    data = load_context(args.data).data_dir
+    sha, subject = undo(data, force=args.force)
+    emit({"reverted": sha, "subject": subject})
+    return EXIT_OK
+
+
+def _cmd_diff_last(args) -> int:
+    data = load_context(args.data).data_dir
+    first = last_commit(data)
+    emit({"commit": first[0] if first else None, "subject": first[1] if first else None,
+          "diff": diff_last(data)})
+    return EXIT_OK
+
+
+def _cmd_week(args) -> int:
+    ctx = load_context(args.data)
+    now = datetime.now().astimezone()
+    since = _parse_day(args.since) if args.since else now - timedelta(days=7)
+    commits = week(ctx.data_dir, now=now, days=(now - since).total_seconds() / 86400)
+    from . import pending  # noqa: PLC0415  (T7)
+    done, opened = pending.activity_since(ctx, since.date().isoformat())
+    emit({"since": since.date().isoformat(), "until": now.date().isoformat(),
+          "commits": [{k: c[k] for k in ("sha", "date", "subject")} for c in commits],
+          "done": done, "opened": opened})
+    return EXIT_OK
+
+
+def register(subparsers) -> None:
+    p = subparsers.add_parser("commit", help="commit a tool write in the data repo as 'sec: ...'")
+    p.add_argument("message")
+    p.add_argument("--pre-snapshot", action="store_true",
+                   help="commit pending hand edits first (only safe if the write has not happened yet)")
+    p.set_defaults(func=_cmd_commit)
+    p = subparsers.add_parser("snapshot", help="commit pending hand edits before a sec: write")
+    p.set_defaults(func=_cmd_snapshot)
+    p = subparsers.add_parser("undo", help="revert the last sec: commit")
+    p.add_argument("--force", action="store_true",
+                   help="commit hand edits first, then revert (after the person confirmed)")
+    p.set_defaults(func=_cmd_undo)
+    p = subparsers.add_parser("diff-last", help="show the last sec: commit")
+    p.set_defaults(func=_cmd_diff_last)
+    p = subparsers.add_parser("week", help="what sec: did and what changed this week")
+    p.add_argument("--since", metavar="YYYY-MM-DD")
+    p.set_defaults(func=_cmd_week)

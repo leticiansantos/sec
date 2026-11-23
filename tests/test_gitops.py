@@ -110,17 +110,31 @@ def test_undo_forced_with_non_conflicting_hand_edit(data):
     assert (data / "a.md").read_text() == body + "tail by hand\n"
 
 
-def test_undo_refuses_on_revert_conflict(data):
+def test_undo_refuses_hand_edit_committed_after(data):
     (data / "a.md").write_text("1\n")
     gitops.commit(data, "sec: first")
     (data / "a.md").write_text("2\n")
-    git(data, "commit", "-qam", "manual change")  # later commit on same file
+    git(data, "commit", "-qam", "manual change")
     head = git(data, "rev-parse", "HEAD")
-    with pytest.raises(gitops.RevertConflict):
+    with pytest.raises(gitops.ManualEditConflict) as e:
         gitops.undo(data)
+    assert e.value.code == "undo-manual-edits" and e.value.details == {"files": ["a.md"]}
+    # confirmed: real conflict, refused, tree left clean
+    with pytest.raises(gitops.RevertConflict) as e:
+        gitops.undo(data, force=True)
+    assert e.value.code == "undo-conflict"
     assert git(data, "rev-parse", "HEAD") == head
     assert git(data, "status", "--porcelain") == ""
     assert (data / "a.md").read_text() == "2\n"
+
+
+def test_unrelated_hand_edits_do_not_block_undo(data):
+    (data / "a.md").write_text("1\n")
+    gitops.commit(data, "sec: first")
+    (data / "other.md").write_text("x\n")
+    git(data, "add", "-A"); git(data, "commit", "-qm", "manual other")
+    gitops.undo(data)
+    assert not (data / "a.md").exists() and (data / "other.md").exists()
 
 
 def test_refuses_data_inside_code_repo(tmp_path):
@@ -171,3 +185,58 @@ def test_week_window_and_filter(data):
     items = gitops.week(data, now=now)
     assert [i["subject"] for i in items] == ["sec: newest", "sec: in window"]
     assert items[0]["files"] == ["new.md"]
+
+
+# ---- CLI (load_context patched until config.py lands)
+@pytest.fixture
+def cli(data, monkeypatch, capsys):
+    from seclib import Context
+    import sec
+    monkeypatch.setattr(gitops, "load_context",
+                        lambda override=None: Context(data, {"paths": {}}, "test"))
+
+    def run(*argv):
+        code = sec.main(["--data", str(data), *argv])
+        cap = capsys.readouterr()
+        import json
+        return code, (json.loads(cap.out) if cap.out.strip() else None), \
+            (json.loads(cap.err) if cap.err.strip() else None)
+    return run
+
+
+def test_cli_commit_diff_undo(data, cli):
+    (data / "hand.md").write_text("by hand\n")
+    code, out, _ = cli("snapshot")
+    assert code == 0 and out["pre_commit"]
+    (data / "a.md").write_text("hello\n")
+    code, out, _ = cli("commit", "capture")
+    assert code == 0 and out["files"] == ["a.md"] and out["pre_commit"] is None
+    code, out, _ = cli("diff-last")
+    assert out["subject"] == "sec: capture" and "+hello" in out["diff"]
+    code, out, _ = cli("undo")
+    assert code == 0 and out["subject"] == "sec: capture"
+    code, out, err = cli("undo")
+    assert code == 2 and err["error"] == "nothing-to-undo"
+
+
+def test_cli_commit_keeps_tool_write_separate_from_snapshot(data, cli):
+    (data / "hand.md").write_text("h\n")
+    cli("snapshot")
+    (data / "a.md").write_text("x\n")
+    code, out, _ = cli("commit", "sec: x")
+    assert out["files"] == ["a.md"]
+    assert subjects(data)[:2] == ["sec: x", gitops.MANUAL_SUBJECT]
+
+
+def test_cli_commit_pre_snapshot_flag(data, cli):
+    (data / "hand.md").write_text("h\n")
+    code, out, _ = cli("commit", "--pre-snapshot", "sec: x")
+    assert out["pre_commit"] and out["commit"] is None
+
+
+def test_cli_undo_refusal_json(data, cli):
+    (data / "a.md").write_text("1\n")
+    gitops.commit(data, "sec: first")
+    (data / "a.md").write_text("hand\n")
+    code, out, err = cli("undo")
+    assert code == 2 and err["error"] == "undo-manual-edits" and err["details"] == {"files": ["a.md"]}
