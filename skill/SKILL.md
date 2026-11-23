@@ -3,14 +3,14 @@ name: sec
 description: Personal assistant that keeps a person's to-dos, promises and customer notes in a local data folder (Markdown plus git). Captures what the person says in chat, imports their Slack self-DM notes and a Google Doc list on request, lists pending items, marks done, undoes, summarizes a customer or the week. Reads external tools, never writes to them. Runs only as /sec.
 disable-model-invocation: true
 argument-hint: "[text to record | print | pull | pendente | feito N | reabre N | desfaz | cliente <name> | importar | semana | check | where]"
-allowed-tools: Bash(python3 *scripts/sec.py *), Read, Glob, Grep, Edit, Write, mcp__slack__slack_read_api_call, mcp__google__drive_file_get, mcp__google__docs_document_export_as_markdown, mcp__google__docs_document_get
+allowed-tools: Bash(python3 ${CLAUDE_SKILL_DIR}/scripts/sec.py *), Read, Glob, Grep, Edit, Write, mcp__slack__slack_read_api_call, mcp__google__drive_file_get, mcp__google__docs_document_export_as_markdown, mcp__google__docs_document_get
 ---
 
 # sec
 
 A personal assistant over a local data folder. The input is in `<argumentos>` at the end of this file. Every value about the person (name, Slack IDs, prefix, time zone, language, partners, doc ID, folders) comes from `sec.toml` in the data folder. Nothing in this file is specific to one person.
 
-All mechanical work is done by `python3 "${CLAUDE_SKILL_DIR}/scripts/sec.py"` (called `sec.py` below). It prints JSON; you turn it into text. Use `${CLAUDE_SKILL_DIR}` exactly as given (it may be a symlink path); never rewrite it.
+All mechanical work is done by `python3 ${CLAUDE_SKILL_DIR}/scripts/sec.py` (called `sec.py` below). It prints JSON; you turn it into text. Use `${CLAUDE_SKILL_DIR}` exactly as given (it may be a symlink path); never rewrite it. Write the command unquoted, exactly `python3 ${CLAUDE_SKILL_DIR}/scripts/sec.py <args>`: the `allowed-tools` pattern matches that string, and any other script path is not pre-approved.
 
 ## Rules for every run
 
@@ -35,8 +35,8 @@ All mechanical work is done by `python3 "${CLAUDE_SKILL_DIR}/scripts/sec.py"` (c
 - [ ] 3 route by the first word of <argumentos>
 ```
 
-1. Run `python3 "${CLAUDE_SKILL_DIR}/scripts/sec.py" state clean` (removes leftovers of an earlier pull).
-2. Run `python3 "${CLAUDE_SKILL_DIR}/scripts/sec.py" where` and keep `repo_dir` (the code repo, where `templates/` lives). Show one line: the data folder, and the lock status. Errors `data-dir-not-found` or `config-invalid`: say exactly what is missing and stop, without guessing a value. Lock `missing` or `diverged`: warn that external writes may not be blocked, and continue read-only.
+1. Run `python3 ${CLAUDE_SKILL_DIR}/scripts/sec.py state clean` (removes leftovers of an earlier pull).
+2. Run `python3 ${CLAUDE_SKILL_DIR}/scripts/sec.py where` and keep `repo_dir` (the code repo, where `templates/` lives). Show one line: the data folder, and the lock status. Errors `data-dir-not-found` or `config-invalid`: say exactly what is missing and stop, without guessing a value. Lock `missing` or `diverged`: warn that external writes may not be blocked, and continue read-only.
 3. Read the config with `sec.py config check`; stop if it reports problems.
 4. At the end, on error and on cancel, run `sec.py state clean` again.
 
