@@ -7,7 +7,6 @@ with personal data cannot leak through an error message.
 from __future__ import annotations
 
 import copy
-import json
 import os
 import re
 import tomllib
@@ -257,6 +256,19 @@ def _unknown(problems: list[str], name: str, table: dict[str, Any]) -> None:
                 problems.append(f"{name}.{key}: unknown key")
 
 
+def _check_schema(raw: dict[str, Any]) -> None:
+    """Older data needs ``upgrade``; newer data needs a newer tool. Both come
+    before any other problem so the skill can branch on them."""
+    found = raw.get("schema")
+    if isinstance(found, int) and not isinstance(found, bool):
+        if found < SCHEMA:
+            raise SecError("upgrade-required", "sec.toml schema is older than this tool",
+                           **{"from": found, "to": SCHEMA})
+        if found > SCHEMA:
+            raise SecError("tool-too-old", "sec.toml schema is newer than this tool",
+                           found=found, supported=SCHEMA)
+
+
 def _read(data_dir: Path) -> tuple[dict[str, Any], list[str]]:
     path = data_dir / CONFIG_NAME
     try:
@@ -268,6 +280,7 @@ def _read(data_dir: Path) -> tuple[dict[str, Any], list[str]]:
         return {}, [f"{CONFIG_NAME}: invalid TOML ({exc})"]
     except OSError:
         return {}, [f"{CONFIG_NAME}: cannot be read"]
+    _check_schema(raw)
     cfg = apply_defaults(raw)
     return cfg, validate(cfg)
 
@@ -287,30 +300,11 @@ def load_context(override: str | None = None) -> Context:
 
 # --------------------------------------------------------------------- CLI
 
-def _git_root(path: Path) -> Path | None:
-    for candidate in (path, *path.resolve().parents):
-        if (candidate / ".git").exists():
-            return candidate
-    return None
-
-
 def lock_status(data_dir: Path) -> dict[str, str]:
-    """Light check of the data-folder lock (``.claude/settings.local.json`` at
-    the data git root). ``ok`` needs a deny list and a PreToolUse hook that
-    names ``slack_guard``. Full comparison with the template comes with T6.
-    """
-    root = _git_root(data_dir) or data_dir
-    path = root / ".claude" / "settings.local.json"
-    if not path.is_file():
-        return {"status": "missing", "path": str(path)}
-    try:
-        settings = json.loads(path.read_text(encoding="utf-8"))
-        deny = settings["permissions"]["deny"]
-        hooks = settings["hooks"]["PreToolUse"]
-        ok = bool(deny) and "slack_guard" in json.dumps(hooks)
-    except (OSError, ValueError, KeyError, TypeError):
-        ok = False
-    return {"status": "ok" if ok else "diverged", "path": str(path)}
+    """``ok`` | ``missing`` | ``diverged``: the data-folder lock against the template."""
+    from . import lock  # noqa: PLC0415  (lock imports config)
+
+    return lock.status(data_dir)
 
 
 def _cmd_where(args) -> int:

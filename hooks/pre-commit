@@ -1,0 +1,20 @@
+#!/bin/sh
+# pre-commit: runs the leak guard (hooks/leak_guard.py), which then chains to the
+# user-global hook directory when needed. Finds the guard next to this file
+# (also through a symlink), else in the work tree's hooks/ directory.
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case $link in
+    /*) self=$link ;;
+    *) self=$(dirname "$self")/$link ;;
+  esac
+done
+dir=$(cd "$(dirname "$self")" && pwd -P)
+guard=$dir/leak_guard.py
+if [ ! -f "$guard" ]; then
+  top=$(git rev-parse --show-toplevel) || exit 1
+  guard=$top/hooks/leak_guard.py
+fi
+[ -f "$guard" ] || { echo "sec: leak_guard.py not found; blocked to be safe." >&2; exit 1; }
+exec python3 "$guard" pre-commit "$@"
