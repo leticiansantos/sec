@@ -1,0 +1,19 @@
+schema = 1
+
+[user]
+name = "Ana Exemplo"
+slack_user = "UEXAMPLE01"
+language = "en"
+
+[slack]
+self_dm_channel = "DEXAMPLE01"
+prefix = "sec"
+
+[[partners]]
+key = "parceiro"
+display = "Parceiro Exemplo"
+
+[[partners]]
+key = "outro"
+display = "Outro Parceiro"
+role = "Sales Engineer"

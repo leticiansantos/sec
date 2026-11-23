@@ -1,0 +1,1 @@
+{"ok": true, "messages": [{"type": "message", "user": "UEXAMPLE01", "text": "sec: see the attached screenshot for Acme", "ts": "1700000900.000100", "files": [{"id": "FEXAMPLE01", "name": "synthetic-shot.png", "mimetype": "image/png"}]}], "has_more": false}
