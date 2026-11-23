@@ -249,3 +249,61 @@ def test_cli_write_refuses_old_schema(cli):
     toml.write_text(toml.read_text().replace("schema = 1", "schema = 0"))
     code, _, err = cli("done", "1")
     assert code == 2 and err["error"] in ("upgrade-required", "config-invalid")
+
+
+# ---- shared synthetic fixtures (T3)
+FIX = Path(__file__).resolve().parent / "fixtures"
+
+
+def _fixture_cases():
+    import tomllib
+    cases = [("data/sec.toml", "data/pendencias.md"),
+             ("variants/sec-0-partners.toml", "variants/pendencias-0-partners.md"),
+             ("variants/sec-2-partners.toml", "variants/pendencias-2-partners.md")]
+    out = []
+    for toml, md in cases:
+        raw = tomllib.loads((FIX / toml).read_text(encoding="utf-8"))
+        cfg = cfg_for(*[(p["key"], p["display"]) for p in raw.get("partners", [])],
+                      language=raw.get("user", {}).get("language", "pt-BR"))
+        cfg["user"]["name"] = raw["user"]["name"]
+        out.append(pytest.param(cfg, (FIX / md).read_text(encoding="utf-8"), id=md))
+    return out
+
+
+@pytest.mark.parametrize("cfg,text", _fixture_cases())
+def test_fixtures_roundtrip_and_check(cfg, text):
+    from seclib.pending import parse, render
+    d = parse(text, cfg)
+    assert render(d) == text
+    assert d.check() == []
+    assert d.items and all(i.owner is not None for i in d.items)
+
+
+def test_fixture_data_counts_pair_and_concluidas():
+    cfg, text = _fixture_cases()[0].values
+    d = Doc.parse(text, Sections.from_config(cfg))
+    assert len(d.items) == 9
+    assert d.get(4).pair == 7 and d.get(7).pair == 4
+    assert d.get(9).owner == "user" and d.get(9).done
+    assert d.get(5).source == "slack ts=1700000000.000100"
+    assert {i.origin for i in d.items} == {"A", "D", "S", "P"}
+    assert d.counts()["partner_open"] == {cfg["partners"][0]["key"]: 2}
+
+
+def test_fixture_two_partners_have_one_section_each(cli):
+    cfg, text = _fixture_cases()[2].values
+    d = Doc.parse(text, Sections.from_config(cfg))
+    owners = {i.owner for i in d.items}
+    assert owners >= {p["key"] for p in cfg["partners"]}
+    assert set(d.counts()["partner_open"]) == {p["key"] for p in cfg["partners"]}
+
+
+@pytest.mark.parametrize("bad", ["two\nlines", "a | b", "cr\rhere"])
+def test_invalid_field_refused_and_file_unchanged(cli, bad):
+    before = cli.path.read_text()
+    for argv in (("add", "--origin", "A", "--account", "Acme", "--what", bad),
+                 ("add", "--origin", "A", "--account", "Acme", "--what", "ok", "--context", bad),
+                 ("edit", "1", "--what", bad)):
+        code, _, err = cli(*argv)
+        assert code == 2 and err["error"] == "invalid-field"
+    assert cli.path.read_text() == before

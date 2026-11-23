@@ -136,6 +136,13 @@ def _parse_item(text: str):
     return item
 
 
+def _validate_fields(**fields):
+    """Refuse values that would break the line format: newline or the ' | ' separator."""
+    for name, value in fields.items():
+        if isinstance(value, str) and ("\n" in value or "\r" in value or " | " in value):
+            raise SecError("invalid-field", f"field '{name}' contains a newline or ' | '")
+
+
 class Doc:
     def __init__(self, lines, items, broken, sections):
         self.lines = lines        # list[str] with line endings; items' lines are placeholders
@@ -252,6 +259,7 @@ class Doc:
 
     def edit(self, id_: int, **changes):
         allowed = {"account", "project", "what", "context", "origin", "source", "pair"}
+        _validate_fields(**changes)
         bad = set(changes) - allowed
         if bad:
             raise PendingError(f"cannot edit: {', '.join(sorted(bad))}")
@@ -293,6 +301,8 @@ class Doc:
             pair=None):
         """Insert a new open item at the end of the owner's section (or of its
         ``### <account>`` subsection when there is one). Returns the Item."""
+        _validate_fields(origin=origin, account=account, what=what, context=context,
+                         project=project, source=source)
         start, end = self._section_range(owner)
         at = sub_name = None
         for n in range(start + 1, end):
