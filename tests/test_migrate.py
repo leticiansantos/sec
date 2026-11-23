@@ -94,15 +94,23 @@ def test_seed_errors(tmp_path):
         migrate.read_seed(seed)
 
 
-def test_item_with_pipe_is_skipped_not_corrupted():
-    new, info = run("## Minhas (Fulano)\n- [ ] a | b\n- [ ] ok\n")
-    assert info["skipped"] == 1 and "- [ ] a | b" in new and "#1 " in new
+def test_item_with_pipe_is_not_corrupted_and_migrate_fails_loudly():
+    text = "## Minhas (Fulano)\n- [ ] a | b\n- [ ] ok\n"
+    with pytest.raises(SecError) as e:               # the untouched line would fail `check`
+        run(text)
+    assert e.value.code == "migrate-check-failed" and e.value.exit_code == 1
+    assert e.value.details["problems"][0]["line"] == 2
 
 
-def test_lines_outside_known_sections_untouched_when_others_exist():
+def test_lines_outside_known_sections_untouched_but_reported():
     text = "## Minhas (Fulano)\n- [ ] mine\n\n## Rascunho\n- [ ] not mine\n"
-    new, info = run(text)
-    assert new.endswith("## Rascunho\n- [ ] not mine\n") and info["converted"] == 1
+    with pytest.raises(SecError) as e:               # `check` flags the stray checkbox line
+        run(text)
+    assert e.value.code == "migrate-check-failed"
+    assert any("not mine" in p["problem"] for p in e.value.details["problems"])
+    ok = "## Minhas (Fulano)\n- [ ] mine\n\n## Rascunho\nplain notes here\n"
+    new, info = run(ok)
+    assert new.endswith("## Rascunho\nplain notes here\n") and info["converted"] == 1
 
 
 def test_mixed_file_keeps_existing_ids():
@@ -329,3 +337,100 @@ def test_cli_suffix_file_dry_run_then_real_run(cli):
     cli("migrate", "--date", "2026-11-23")
     assert cli("check")[1]["ok"]
     assert cli("migrate")[1]["changed"] is False
+
+
+# ---- T22: 3-field lines, --legacy-date/--legacy-origin, check-after-migrate invariant
+LEGACY_3FIELD = """## Minhas (Fulano)
+
+### Acme
+- [ ] 2026-11-03 (D) | Acme | Do the thing
+- [ ] 2026-11-04 (S) | Acme › Projeto X | Another one | fonte slack ts=1700000000.000200
+- [x] 2026-11-05 (A) | Acme | Done three fields
+- [ ] 2026-11-06 (P) | Acme | Four fields | sexta
+
+## Do Parceiro (só acompanhar)
+
+- Plain partner bullet
+
+## Concluídas
+
+- Free text done
+- [x] 2026-10-01 (D) | Globex | Done with date and origin
+"""
+
+ALL_LEGACY = [LEGACY, LEGACY_SUFFIX, LEGACY_3FIELD]
+
+
+def test_three_field_lines_get_id_and_dash_context():
+    new, info = run2(LEGACY_3FIELD, CFG)
+    lines = new.splitlines()
+    assert "- [ ] #1 2026-11-03 (D) | Acme | Do the thing | —" in lines
+    assert "- [ ] #2 2026-11-04 (S) | Acme › Projeto X | Another one | — | fonte slack ts=1700000000.000200" in lines
+    assert "- [x] #3 2026-11-05 (A) | Acme | Done three fields | — | feito 2026-11-23" in lines
+    assert "- [ ] #4 2026-11-06 (P) | Acme | Four fields | sexta" in lines
+    assert info["converted"] == 7 and info["skipped"] == 0
+
+
+def test_legacy_date_and_origin_apply_only_to_items_without_their_own():
+    new, _ = migrate.migrate_text(LEGACY_3FIELD, CFG, "2026-11-23",
+                                  legacy_date="2026-09-15", legacy_origin="D")
+    d = Doc.parse(new, Sections.from_config(CFG))
+    by_what = {i.what: i for i in d.items}
+    bullet, free = by_what["Plain partner bullet"], by_what["Free text done"]
+    assert (bullet.date, bullet.origin) == ("2026-09-15", "D")
+    assert (free.date, free.origin, free.done_date) == ("2026-09-15", "D", "2026-09-15")
+    own = by_what["Do the thing"]                      # carries its own date and origin
+    assert (own.date, own.origin) == ("2026-11-03", "D")
+    own_done = by_what["Done with date and origin"]
+    assert (own_done.date, own_done.origin, own_done.done_date) == ("2026-10-01", "D", "2026-09-15")
+    assert d.check() == []
+
+
+def test_defaults_unchanged_without_legacy_flags():
+    d = Doc.parse(run2(LEGACY_3FIELD, CFG)[0], Sections.from_config(CFG))
+    bullet = next(i for i in d.items if i.what == "Plain partner bullet")
+    assert (bullet.date, bullet.origin) == ("2026-11-23", "A")
+
+
+def test_bad_legacy_flags_are_refused(cli):
+    code, _, err = cli("migrate", "--legacy-date", "last week")
+    assert code == 2 and err["error"] == "bad-date"
+    with pytest.raises(SystemExit):                        # argparse: not one of A|D|S|P
+        cli("migrate", "--legacy-origin", "Z")
+
+
+def test_cli_legacy_flags_end_to_end(cli):
+    cli.path.write_text(LEGACY_3FIELD)
+    (cli.path.parent / "links-seed.txt").unlink()
+    code, out, _ = cli("migrate", "--date", "2026-11-23", "--legacy-date", "2026-09-15", "--legacy-origin", "D")
+    assert code == 0 and "(D) | Parceiro" not in out["diff"]
+    assert "2026-09-15 (D) |" in cli.path.read_text()
+    assert cli("check")[1]["ok"]
+
+
+@pytest.mark.parametrize("text", ALL_LEGACY, ids=["basic", "suffix", "three-field"])
+def test_check_is_ok_after_migrate_on_every_legacy_fixture(text, cli):
+    cli.path.write_text(text)
+    (cli.path.parent / "links-seed.txt").unlink()
+    code, out, err = cli("migrate", "--date", "2026-11-23")
+    assert code == 0, err
+    assert cli("check")[1] == {"ok": True, "problems": []}
+    assert cli("migrate")[1]["changed"] is False       # and a second run is a no-op
+
+
+def test_migrate_fails_loudly_without_writing_when_result_would_not_check(cli):
+    # a duplicated id the migration cannot fix -> the result would fail `check`
+    text = ("## Minhas (Fulano)\n- [ ] #5 2026-01-01 (A) | Acme | one | —\n"
+            "- [ ] #5 2026-01-02 (A) | Acme | two | —\n- [ ] legacy line\n")
+    cli.path.write_text(text)
+    (cli.path.parent / "links-seed.txt").unlink()
+    for argv in (("migrate",), ("migrate", "--dry-run")):
+        code, out, err = cli(*argv)
+        assert (code, out, err["error"]) == (1, None, "migrate-check-failed")
+        assert any("duplicate id #5" in p["problem"] for p in err["details"]["problems"])
+    assert cli.path.read_text() == text
+
+
+def test_noop_on_an_already_failing_file_does_not_fail():
+    text = "## Minhas (Fulano)\n- [ ] #5 2026-01-01 (A) | Acme | one | —\n- [ ] #5 2026-01-02 (A) | Acme | two | —\n"
+    assert run2(text, CFG)[0] == text   # nothing to migrate: stays a plain no-op (check reports it)

@@ -17,6 +17,8 @@
 #                       if anything differs. Writes nothing.
 #   --yes               answer yes to confirmations (needed when not on a terminal)
 #   --adopt | --no-adopt   number an existing pendencias.md (default: ask)
+#   --legacy-date YYYY-MM-DD  when adopting: date for old items that have none (default: today)
+#   --legacy-origin A|D|S|P   when adopting: origin for old items that have none (default: A)
 #   --skip-venv         do not create .venv or install pytest
 #   --skip-tests        do not run pytest
 #   --name N --slack-user U --dm-channel D --language pt-BR|en --timezone TZ
@@ -35,6 +37,7 @@ CHECK=0
 UPDATE=0
 YES=0
 ADOPT=""
+LEGACY_ARGS=()
 SKIP_VENV=0
 SKIP_TESTS=0
 NAME=""
@@ -345,7 +348,7 @@ print(cfg.get("paths", {}).get(sys.argv[2], d.get(sys.argv[2], "")))' "$DATA/sec
 adopt_existing() {
   [ "${PEND_EXISTED:-0}" = 1 ] || return 0
   local out changed code msg
-  if ! out=$(secd migrate --dry-run 2>&1); then
+  if ! out=$(secd migrate --dry-run ${LEGACY_ARGS[@]+"${LEGACY_ARGS[@]}"} 2>&1); then
     # Never hide why adoption failed: the person must see it (nothing was written).
     code=$(printf '%s' "$out" | json_get error 2>/dev/null || true)
     msg=$(printf '%s' "$out" | json_get message 2>/dev/null || true)
@@ -363,7 +366,7 @@ adopt_existing() {
   printf '%s' "$out" | json_get diff
   if [ "$ADOPT" = yes ] || { [ -z "$ADOPT" ] && confirm "Adotar o pendencias.md existente (numerar itens)?" "Adopt the existing pendencias.md (number the items)?"; }; then
     secd snapshot >/dev/null   # hand edits get their own commit, so undo cannot revert them
-    secd migrate >/dev/null
+    secd migrate ${LEGACY_ARGS[@]+"${LEGACY_ARGS[@]}"} >/dev/null
     secd commit "sec: migração" >/dev/null
     ADOPTED=1
     say "pendências numeradas e commitadas" "pending items numbered and committed"
@@ -536,6 +539,9 @@ while [ $# -gt 0 ]; do
     --yes) YES=1 ;;
     --adopt) ADOPT=yes ;;
     --no-adopt) ADOPT=no ;;
+    --legacy-date|--legacy-origin)
+      [ $# -ge 2 ] || die "$1 precisa de um valor" "$1 needs a value"
+      LEGACY_ARGS+=("$1" "$2"); shift ;;
     --skip-venv) SKIP_VENV=1 ;;
     --skip-tests) SKIP_TESTS=1 ;;
     --name|--slack-user|--dm-channel|--language|--timezone|--prefix|--doc-id|--partner)
