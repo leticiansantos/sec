@@ -128,7 +128,7 @@ def test_check_passes_after_install_and_writes_nothing(layout):
     assert snapshot(data) == before
 
 
-def test_demo_installs_synthetic_data_without_pointer(tmp_path):
+def test_demo_installs_synthetic_data_and_writes_a_missing_pointer(tmp_path):
     data = tmp_path / "demo"
     code = tmp_path / "code"
     for rel in tracked_files():
@@ -138,7 +138,8 @@ def test_demo_installs_synthetic_data_without_pointer(tmp_path):
     r = install(code, "--demo", "--data", str(data), "--skip-tests")
     assert r.returncode == 0, r.stdout + r.stderr
     assert "Ana Exemplo" in (data / "sec.toml").read_text()
-    assert not Path(os.environ["HOME"], ".config", "sec", "path").exists()
+    assert Path(os.environ["HOME"], ".config", "sec", "path").read_text().strip() == str(data.resolve())
+    assert "ponta a ponta ok" in r.stdout        # seeded files count as new: the selftest runs
     assert os.readlink(data / ".claude" / "skills" / "sec") == str((code / "skill").resolve())
     again = install(code, "--demo", "--data", str(data), "--skip-tests")
     assert again.returncode == 0, again.stdout + again.stderr
@@ -504,3 +505,20 @@ def test_tilde_in_data_is_expanded_and_the_repo_check_uses_real_paths(layout, tm
     os.symlink(code, link)
     r = install(code, "--skip-tests", "--yes", *PERSON, "--data", str(link / "newdata"))
     assert r.returncode == 2 and not (code / "newdata").exists()
+
+
+def test_demo_leaves_an_existing_pointer_and_prints_the_export_line(tmp_path):
+    ptr = Path(os.environ["HOME"], ".config", "sec", "path")
+    ptr.parent.mkdir(parents=True)
+    ptr.write_text("/my/real/data\n")
+    data, code = tmp_path / "demo", tmp_path / "code"
+    for rel in tracked_files():
+        (code / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO / rel, code / rel)
+    r = install(code, "--demo", "--data", str(data), "--skip-tests")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert ptr.read_text() == "/my/real/data\n"
+    assert f"export SEC_DATA_DIR={data.resolve()}" in r.stdout
+    assert "ponta a ponta ok" in r.stdout
+    again = install(code, "--demo", "--data", str(data), "--skip-tests")
+    assert again.returncode == 0 and ptr.read_text() == "/my/real/data\n"
