@@ -239,7 +239,7 @@ def test_personal_value_in_commit_message_found_by_history_scan(world):
 def test_coauthor_trailer_is_not_a_finding(world):
     repo, _, env = world
     sh(repo, "git", "-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m",
-       "feat: x\n\nCo-authored-by: Isaac <no-reply@" + "databricks" + ".com>", env=env)
+       "feat: x\n\nCo-authored-by: Isaac <no-reply@" + "corp" + ".io>", env=env)
     scan = sh(repo, "python3", "skill/scripts/sec.py", "leakcheck", "--history", env=env)
     assert scan.returncode == 0, out_text(scan)
 
