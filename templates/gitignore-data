@@ -1,0 +1,7 @@
+# Managed by sec install.sh. Machine-specific or temporary files stay out of the data history.
+.claude/settings.local.json
+.claude/skills/
+state/tmp/
+.DS_Store
+.venv/
+.team/
