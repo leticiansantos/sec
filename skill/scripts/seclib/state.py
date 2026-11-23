@@ -114,6 +114,18 @@ def clean_tmp(state_dir: Path) -> list[str]:
     return removed
 
 
+def require_in_tmp(state_dir: Path, file: str) -> Path:
+    """Resolve ``file`` and require it to be inside ``<state>/tmp`` (symlinks and ``..`` followed)."""
+    tmp_raw = tmp_dir(state_dir)
+    tmp = tmp_raw.resolve()
+    path = Path(file).resolve()
+    if tmp_raw.is_symlink() or not path.is_relative_to(tmp) or path == tmp:
+        raise SecError("path-outside-tmp", "file must be inside the state tmp dir", tmp=str(tmp))
+    if not path.is_file():
+        raise SecError("file-not-found", "file not found", file=str(path))
+    return path
+
+
 def _cmd_get(args) -> int:
     ctx = load_context(args.data)
     emit(load_state(ctx.path("state"), ctx.config))

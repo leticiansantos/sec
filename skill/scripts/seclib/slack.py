@@ -88,14 +88,7 @@ def _write_atomic(path: Path, payload: dict[str, Any]) -> None:
 def _cmd_filter(args) -> int:
     ctx = load_context(args.data)
     sdir = ctx.path("state")
-    tmp_raw = state_mod.tmp_dir(sdir)
-    tmp = tmp_raw.resolve()
-    path = Path(args.file).resolve()  # follows symlinks and ".."
-    if tmp_raw.is_symlink() or not path.is_relative_to(tmp) or path == tmp:
-        raise SecError("path-outside-tmp", "history file must be inside the state tmp dir",
-                       tmp=str(tmp))
-    if not path.is_file():
-        raise SecError("file-not-found", "history file not found", file=str(path))
+    path = state_mod.require_in_tmp(sdir, args.file)
     text = path.read_text(encoding="utf-8", errors="replace")
     try:
         raw = json.loads(text)
