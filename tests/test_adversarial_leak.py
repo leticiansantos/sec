@@ -244,14 +244,12 @@ def test_coauthor_trailer_is_not_a_finding(world):
     assert scan.returncode == 0, out_text(scan)
 
 
-@pytest.mark.xfail(strict=False, reason="hardening: accent/spacing variants of a personal name")
 @pytest.mark.parametrize("variant", ["Zélda Quimera", "Zelda  Quimera", "Zelda\nQuimera"])
 def test_personal_name_variants_blocked(world, variant):
     repo, _, env = world
     assert_blocked(try_commit(repo, {"docs/a.md": f"by {variant}\n"}, env))
 
 
-@pytest.mark.xfail(strict=False, reason="hardening: personal value inside a file *name*")
 def test_personal_value_in_filename_blocked(world):
     repo, _, env = world
     assert_blocked(try_commit(repo, {"tests/fixtures/zelda-quimera.md": "ok\n"}, env))
@@ -324,7 +322,6 @@ def test_amend_is_scanned(world):
     assert_blocked(sh(repo, "git", "commit", "-q", "--amend", "--no-edit", env=env), P_NAME)
 
 
-@pytest.mark.xfail(strict=False, reason="hardening: symlink in an allowed path pointing at personal data")
 def test_symlink_to_outside_file_blocked(world):
     repo, data, env = world
     (repo / "docs").mkdir(exist_ok=True)
