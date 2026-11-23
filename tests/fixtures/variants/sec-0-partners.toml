@@ -1,0 +1,8 @@
+schema = 1
+
+[user]
+name = "Ana Exemplo"
+slack_user = "UEXAMPLE01"
+
+[slack]
+self_dm_channel = "DEXAMPLE01"
