@@ -242,7 +242,7 @@ def test_cli_where_lock_states(tmp_path, run_sec, make_git_repo):
     path.parent.mkdir()
     path.write_text("{}")
     assert json.loads(run_sec("--data", str(d), "where").stdout)["lock"]["status"] == "diverged"
-    path.write_text(json.dumps(lock.render()))
+    path.write_text(json.dumps(lock.render(d)))
     assert json.loads(run_sec("--data", str(d), "where").stdout)["lock"]["status"] == "ok"
 
 

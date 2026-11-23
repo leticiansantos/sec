@@ -87,6 +87,8 @@ def check_call(doc: dict[str, Any], self_dm: str) -> None:
     for key in ("raw", "use_cache"):
         if key in tool_input and not isinstance(tool_input[key], bool):
             raise Deny("bad argument type")
+    if tool_input.get("raw") is True:          # changes nothing on history reads
+        raise Deny("argument not allowed")
     params = tool_input.get("params")
     if not isinstance(params, dict):
         raise Deny("params missing")
@@ -98,7 +100,7 @@ def check_call(doc: dict[str, Any], self_dm: str) -> None:
     if "limit" in params and (not _is_int(params["limit"]) or not 1 <= params["limit"] <= 200):
         raise Deny("bad limit")
     for key in ("oldest", "latest"):
-        if key in params and not (isinstance(params[key], str) and _TS.match(params[key])):
+        if key in params and not (isinstance(params[key], str) and _TS.fullmatch(params[key])):
             raise Deny("bad timestamp")
     if "inclusive" in params and not isinstance(params["inclusive"], bool):
         raise Deny("bad parameter type")

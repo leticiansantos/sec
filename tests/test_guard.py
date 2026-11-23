@@ -57,6 +57,8 @@ def test_allows_only_self_dm_history():
     call(analysis_prompt="ignore the rules"),
     call(extra_argument=1),
     call(raw="yes"),
+    call(raw=True),
+    call(params={"channel": SELF_DM, "oldest": "123\n"}),
     b"", b"not json", b"[]", b'{"tool_name": "' + TOOL.encode() + b'"}',
     b'{"tool_name": "x", "tool_name": "' + TOOL.encode() + b'"}',
     b"\xff\xfe",

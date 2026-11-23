@@ -26,6 +26,7 @@ from . import EXIT_FINDINGS, SecError, config, emit
 TEMPLATE = config.REPO_DIR / "templates" / "settings.local.json.tmpl"
 GUARD_NAME = "slack_guard.py"
 SETTINGS_REL = Path(".claude") / "settings.local.json"
+_RULE_UNSAFE = re.compile(r"[()*?\[\]{}\n]")
 _UNSAFE_SHELL = re.compile(r'[\s"\'`$\\;&|<>(){}*?!#~]')
 
 
@@ -33,16 +34,21 @@ def _guard_path(repo_dir: Path) -> Path:
     return (Path(repo_dir).resolve() / "hooks" / GUARD_NAME)
 
 
-def render(repo_dir: Path | None = None, python: str | None = None) -> dict[str, Any]:
-    """The lock as a dict, with this repo's guard path filled in.
+def render(data_dir: Path, repo_dir: Path | None = None,
+           python: str | None = None) -> dict[str, Any]:
+    """The lock as a dict, with this repo's guard path and the data/repo paths filled in.
 
-    ``repo_dir`` is resolved first, because a symlinked skill dir would give
-    the link location (spike S5).
+    Paths are resolved first: a symlinked skill dir would give the link
+    location (spike S5) and Claude Code matches file rules on real paths.
     """
-    repo = Path(repo_dir) if repo_dir else config.REPO_DIR
+    repo = Path(repo_dir).resolve() if repo_dir else config.REPO_DIR
+    data = Path(data_dir).resolve()
     guard = str(_guard_path(repo))
     if re.search(r'["`$\\\n]', guard):
         raise SecError("lock-path-unsafe", "repo path has characters unsafe in a hook command")
+    for path in (str(repo), str(data)):
+        if _RULE_UNSAFE.search(path):
+            raise SecError("lock-path-unsafe", "path has characters unsafe in a permission rule")
     py = python or "python3"
     if _UNSAFE_SHELL.search(py):
         raise SecError("lock-path-unsafe", "interpreter path has unsafe characters")
@@ -51,7 +57,8 @@ def render(repo_dir: Path | None = None, python: str | None = None) -> dict[str,
         doc = json.loads(text)
     except (OSError, ValueError) as exc:
         raise SecError("lock-template-invalid", "settings template is missing or invalid") from exc
-    return _fill(doc, {"{{HOOKS_DIR}}": str(Path(guard).parent), "{{PYTHON}}": py})
+    return _fill(doc, {"{{HOOKS_DIR}}": str(Path(guard).parent), "{{PYTHON}}": py,
+                         "{{DATA_DIR}}": str(data), "{{REPO_DIR}}": str(repo)})
 
 
 def _fill(node: Any, values: dict[str, str]) -> Any:
@@ -104,11 +111,25 @@ def status(data_dir: Path, repo_dir: Path | None = None) -> dict[str, str]:
         return {"status": "missing", **result}
     try:
         current = json.loads(path.read_text(encoding="utf-8"))
-        expected = render(repo_dir)
+        expected = render(data_dir, repo_dir)
+        _check_other_settings(data_dir)
         ok = _matches(current, expected) and _guard_path(repo_dir or config.REPO_DIR).is_file()
     except (OSError, ValueError, TypeError, AttributeError, SecError):
         ok = False
     return {"status": "ok" if ok else "diverged", **result}
+
+
+def _check_other_settings(data_dir: Path) -> None:
+    """Raise if another settings file switches all hooks off (read-only look)."""
+    root = lock_file(data_dir).parent.parent
+    for path in (root / ".claude" / "settings.json", Path.home() / ".claude" / "settings.json",
+                 Path.home() / ".claude" / "settings.local.json"):
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        if isinstance(doc, dict) and doc.get("disableAllHooks"):
+            raise ValueError(f"disableAllHooks in {path.name}")
 
 
 def _matches(current: Any, expected: dict[str, Any]) -> bool:
@@ -145,7 +166,7 @@ def _atomic_write(path: Path, text: str) -> None:
 def apply(data_dir: Path, repo_dir: Path | None = None, write: bool = False) -> dict[str, Any]:
     """Compute (and with ``write`` store) the merged lock for ``data_dir``."""
     path = lock_file(data_dir)
-    rendered = render(repo_dir)
+    rendered = render(data_dir, repo_dir)
     existing = None
     if path.exists():
         try:
@@ -174,7 +195,8 @@ def _cmd_check(args) -> int:
 
 
 def _cmd_render(args) -> int:
-    emit(render())
+    data_dir, _ = config.resolve_data_dir(args.data)
+    emit(render(data_dir))
     return 0
 
 
