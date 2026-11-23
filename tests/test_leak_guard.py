@@ -101,7 +101,8 @@ def test_doc_ids():
     assert rules(leak.scan_text("docs/a.md", f"doc {DOC_ID}")) == ["gdoc-id"]
     assert leak.scan_text("tests/fixtures/a.md", f"doc {DOC_ID}") == []
     sha = "a1b2c3d4" * 5
-    for ok in (sha, "-" * 50, "a" * 45, "x_" * 25):
+    long_name = "test_pending_add_hostile_what_stays_one_inert_line"
+    for ok in (sha, "-" * 50, "a" * 45, "x_" * 25, long_name, long_name + "_2", "a1" * 22):
         assert leak.scan_text("docs/a.md", ok) == [], ok
 
 

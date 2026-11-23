@@ -194,7 +194,7 @@ def _scan_line(path: str, lineno: int, line: str, rx, *, in_fixtures: bool,
     if not in_fixtures:
         for m in _DOC_ID.finditer(line):
             v = m.group(0)
-            if (any(c.isdigit() for c in v) and any(c.isalpha() for c in v)
+            if (any(c.isdigit() for c in v) and any(c.isupper() for c in v)
                     and not _HEX.match(v)):
                 out.append(_finding(path, lineno, "gdoc-id", v))
     if rx is not None and not exempt_personal:
