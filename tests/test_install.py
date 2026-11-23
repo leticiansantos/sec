@@ -294,6 +294,33 @@ def test_adopts_a_numbered_legacy_file_when_asked(layout):
     assert git(data, "status", "--porcelain") == ""
 
 
+def _legacy_with_bad_seed(data: Path) -> None:
+    data.mkdir(exist_ok=True)
+    (data / "pendencias.md").write_text(
+        "# Pendências\n\n## Minhas (Ana Exemplo)\n\n### Acme\n\n- [ ] Send the demo\n")
+    (data / "links-seed.txt").write_text("1 99\n")  # unknown id: migrate fails
+
+
+def test_adopt_failure_stops_install_when_adopt_was_asked(layout):
+    data, code = layout
+    _legacy_with_bad_seed(data)
+    before = (data / "pendencias.md").read_text()
+    r = install(code, "--skip-tests", "--yes", "--adopt", *PERSON)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "bad-seed" in r.stderr
+    assert (data / "pendencias.md").read_text() == before
+
+
+def test_adopt_failure_is_shown_not_hidden(layout):
+    data, code = layout
+    _legacy_with_bad_seed(data)
+    before = (data / "pendencias.md").read_text()
+    r = install(code, "--skip-tests", "--yes", *PERSON)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "bad-seed" in r.stderr
+    assert (data / "pendencias.md").read_text() == before
+
+
 # ------------------------------------------------------------------ language
 
 def test_messages_follow_the_chosen_language(layout):
