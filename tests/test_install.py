@@ -294,6 +294,26 @@ def test_adopts_a_numbered_legacy_file_when_asked(layout):
     assert git(data, "status", "--porcelain") == ""
 
 
+def test_adopt_passes_legacy_date_and_origin_to_migrate(layout):
+    data, code = layout
+    data.mkdir(exist_ok=True)
+    (data / "pendencias.md").write_text(
+        "# Pendências\n\n## Minhas (Ana Exemplo)\n\n### Acme\n\n- [ ] Send the demo\n\n"
+        "## Concluídas\n\n- Book the discovery call\n")
+    r = install(code, "--skip-tests", "--yes", "--adopt", "--legacy-date", "2026-11-03",
+                "--legacy-origin", "D", *PERSON)
+    assert r.returncode == 0, r.stdout + r.stderr
+    text = (data / "pendencias.md").read_text()
+    assert "2026-11-03 (D) | Acme | Send the demo" in text
+    assert "(D) |" in text.split("Concluídas")[1]
+
+
+def test_legacy_flag_needs_a_value(layout):
+    data, code = layout
+    r = install(code, "--skip-tests", "--yes", "--legacy-date")
+    assert r.returncode == 2
+
+
 def _legacy_with_bad_seed(data: Path) -> None:
     data.mkdir(exist_ok=True)
     (data / "pendencias.md").write_text(
