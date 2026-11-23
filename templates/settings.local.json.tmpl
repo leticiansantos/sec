@@ -1,0 +1,80 @@
+{
+  "permissions": {
+    "deny": [
+      "mcp__slack__slack_write_api_call",
+      "mcp__slack__slack_batch_write_api_call",
+      "mcp__google__gmail_message_send",
+      "mcp__google__gmail_draft_create",
+      "mcp__google__gmail_draft_update",
+      "mcp__google__gmail_draft_delete",
+      "mcp__google__gmail_message_modify",
+      "mcp__google__gmail_message_batch_modify",
+      "mcp__google__gmail_thread_modify",
+      "mcp__google__calendar_calendar_create",
+      "mcp__google__calendar_event_create",
+      "mcp__google__calendar_event_update",
+      "mcp__google__calendar_event_delete",
+      "mcp__google__docs_document_create",
+      "mcp__google__docs_document_create_from_markdown",
+      "mcp__google__docs_document_batch_update",
+      "mcp__google__docs_document_edit_section",
+      "mcp__google__docs_document_find_replace",
+      "mcp__google__docs_document_apply_template_styles",
+      "mcp__google__docs_document_tab_create",
+      "mcp__google__docs_document_tab_rename",
+      "mcp__google__docs_comment_create",
+      "mcp__google__docs_suggestion_resolve",
+      "mcp__google__drive_file_create",
+      "mcp__google__drive_file_update",
+      "mcp__google__drive_file_delete",
+      "mcp__google__drive_file_copy",
+      "mcp__google__drive_permission_create",
+      "mcp__google__drive_permission_update",
+      "mcp__google__drive_permission_delete",
+      "mcp__google__drive_comment_create",
+      "mcp__google__drive_comment_update",
+      "mcp__google__drive_comment_delete",
+      "mcp__google__drive_comment_reply_create",
+      "mcp__google__drive_comment_reply_update",
+      "mcp__google__drive_comment_reply_delete",
+      "mcp__google__sheets_spreadsheet_create",
+      "mcp__google__sheets_spreadsheet_batch_update",
+      "mcp__google__sheets_values_append",
+      "mcp__google__sheets_values_update",
+      "mcp__google__slides_presentation_create",
+      "mcp__google__slides_presentation_batch_update",
+      "mcp__google__tasks_task_create",
+      "mcp__google__tasks_task_update",
+      "mcp__google__tasks_task_delete",
+      "mcp__google__tasks_task_move",
+      "mcp__google__tasks_tasklist_create",
+      "mcp__google__tasks_tasklist_update",
+      "mcp__google__tasks_tasklist_delete",
+      "mcp__google__tasks_clear_completed",
+      "mcp__google__google_write_api_call",
+      "mcp__isaac__*",
+      "mcp__confluence__create_confluence_page",
+      "mcp__confluence__update_confluence_page",
+      "mcp__confluence__reply_to_confluence_comment",
+      "Bash(git push*)",
+      "Bash(git * push*)",
+      "Bash(git remote add*)",
+      "Bash(git * remote add*)",
+      "Bash(git remote set-url*)",
+      "Bash(git * remote set-url*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__slack__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{{PYTHON}} \"{{HOOKS_DIR}}/slack_guard.py\" || exit 2"
+          }
+        ]
+      }
+    ]
+  }
+}

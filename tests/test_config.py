@@ -133,7 +133,6 @@ def problems_for(text: str, tmp_path) -> list[str]:
 
 
 @pytest.mark.parametrize("old,new,needle", [
-    ("schema = 1", "schema = 2", "schema"),
     ("schema = 1", 'schema = "1"', "schema"),
     ('slack_user = "UEXAMPLE01"', 'slack_user = "xexample01"', "user.slack_user"),
     ('self_dm_channel = "DEXAMPLE01"', 'self_dm_channel = "UEXAMPLE01"', "slack.self_dm_channel"),
@@ -149,6 +148,28 @@ def problems_for(text: str, tmp_path) -> list[str]:
 def test_invalid_values(tmp_path, old, new, needle):
     ps = problems_for(MINIMAL.replace(old, new), tmp_path)
     assert any(p.startswith(needle) for p in ps), ps
+
+
+def test_old_schema_needs_upgrade(tmp_path):
+    d = make_dir(tmp_path, MINIMAL.replace("schema = 1", "schema = 0") + "[bogus]\nx = 1\n")
+    with pytest.raises(SecError) as e:
+        config.load_config(d)
+    assert e.value.code == "upgrade-required"        # before any config-invalid problem
+    assert e.value.details == {"from": 0, "to": 1}
+
+
+def test_newer_schema_means_tool_too_old(tmp_path):
+    d = make_dir(tmp_path, MINIMAL.replace("schema = 1", "schema = 7"))
+    with pytest.raises(SecError) as e:
+        config.load_config(d)
+    assert e.value.code == "tool-too-old"
+    assert e.value.details == {"found": 7, "supported": 1}
+
+
+def test_cli_config_check_reports_schema_errors(tmp_path, run_sec):
+    d = make_dir(tmp_path, MINIMAL.replace("schema = 1", "schema = 0"))
+    r = run_sec("--data", str(d), "config", "check")
+    assert r.returncode == 2 and json.loads(r.stderr)["error"] == "upgrade-required"
 
 
 def test_missing_required(tmp_path):
@@ -213,16 +234,15 @@ def test_cli_where(tmp_path, run_sec):
 
 
 def test_cli_where_lock_states(tmp_path, run_sec, make_git_repo):
+    from seclib import lock
+
     d = make_dir(tmp_path)
     make_git_repo(d, initial_commit=False)
-    lock = d / ".claude" / "settings.local.json"
-    lock.parent.mkdir()
-    lock.write_text("{}")
+    path = d / ".claude" / "settings.local.json"
+    path.parent.mkdir()
+    path.write_text("{}")
     assert json.loads(run_sec("--data", str(d), "where").stdout)["lock"]["status"] == "diverged"
-    lock.write_text(json.dumps({
-        "permissions": {"deny": ["Bash(git push:*)"]},
-        "hooks": {"PreToolUse": [{"hooks": [{"command": "python3 /x/slack_guard.py"}]}]},
-    }))
+    path.write_text(json.dumps(lock.render()))
     assert json.loads(run_sec("--data", str(d), "where").stdout)["lock"]["status"] == "ok"
 
 
@@ -236,7 +256,7 @@ def test_cli_config_check(tmp_path, run_sec):
     good = make_dir(tmp_path, name="good")
     r = run_sec("--data", str(good), "config", "check")
     assert r.returncode == 0 and json.loads(r.stdout) == {"ok": True, "problems": []}
-    bad = make_dir(tmp_path, MINIMAL.replace("schema = 1", "schema = 9"), name="bad")
+    bad = make_dir(tmp_path, MINIMAL.replace("name = \"Ana Exemplo\"", "name = \"\""), name="bad")
     r = run_sec("--data", str(bad), "config", "check")
     out = json.loads(r.stdout)
     assert r.returncode == 1 and out["ok"] is False and out["problems"]
