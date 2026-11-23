@@ -11,46 +11,115 @@ from __future__ import annotations
 
 import difflib
 import re
+import unicodedata
 from pathlib import Path
 
-from . import EXIT_OK, SecError, emit, load_context
+from . import EXIT_FINDINGS, EXIT_OK, SecError, emit, load_context
 from . import pending as P
 
 SEED_NAME = "links-seed.txt"
 NO_ACCOUNT = "—"
 _LEGACY = re.compile(r"^(?:- \[( |x)\] |- )(\S.*)$")
 _STRUCK = re.compile(r"^~~(.+)~~$")
+_NOID = re.compile(r"^- \[( |x)\] (\d{4}-\d{2}-\d{2} \([^)]*\) \| .*)$")
+DONE = "done"
+_CONTROL = P._CONTROL
+
+
+def _fold(text):
+    nfkd = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in nfkd if not unicodedata.combining(c)).casefold()
+
+
+def _starts_with_word(heading, prefix):
+    h, p = _fold(heading), _fold(prefix)
+    return h.startswith(p) and not re.match(r"\w", h[len(p):len(p) + 1] or " ")
+
+
+def legacy_section(heading, sections):
+    """Kind of a level-2 heading, whatever its suffix or language.
+
+    Returns ``"user"``, a partner key, ``"done"`` or None. Matches by prefix:
+    ``Minhas``/``Mine``, ``Do <display>``/``From <display>``, ``Concluídas``/``Done``.
+    """
+    for lang in P._TITLES:
+        if _starts_with_word(heading, {"pt-BR": "Minhas", "en": "Mine"}[lang]):
+            return P.USER
+    for key, display in sorted(sections.partners, key=lambda kd: -len(kd[1])):
+        for lead in ("Do", "From"):
+            if _starts_with_word(heading, f"{lead} {display}"):
+                return key
+    for t in P._TITLES.values():
+        if _starts_with_word(heading, t["done"]):
+            return DONE
+    return None
+
+
+def _canonical_title(kind, sections):
+    if kind == DONE:
+        return P._TITLES.get(sections.language, P._TITLES["pt-BR"])["done"]
+    return sections.title(kind)
+
+
+def _from_pipe_form(body):
+    """``- [ ] <date> (<o>) | ...`` (an item that only lacks its id) -> body with ``#<id>`` slot."""
+    m = _NOID.match(body)
+    return m.groups() if m else None
 
 
 def _convert(text, sections, today):
     lines = text.splitlines(keepends=True)
-    doc = P.Doc.parse(text, sections)
-    next_id = doc.next_id()
+    next_id = P.Doc.parse(text, sections).next_id()
     owner = sub = None
     in_done = False
-    converted = skipped = 0
+    converted = skipped = headings = 0
     for n, line in enumerate(lines):
         body = line.rstrip("\r\n")
         end = line[len(body):]
         h = P._HEAD.match(body)
         if h:
             if len(h.group(1)) <= 2:
-                owner, sub = sections.owner_of(h.group(2)), None
-                in_done = sections.is_done_section(h.group(2))
+                kind = legacy_section(h.group(2), sections) if len(h.group(1)) == 2 else None
+                if kind is None:
+                    owner, in_done = sections.owner_of(h.group(2)), sections.is_done_section(h.group(2))
+                else:
+                    owner = P.USER if kind == DONE else kind
+                    in_done = kind == DONE
+                    if sections.owner_of(h.group(2)) is None:  # legacy suffix: rewrite
+                        lines[n] = f"## {_canonical_title(kind, sections)}{end}"
+                        headings += 1
+                sub = None
             elif len(h.group(1)) == 3:
                 sub = h.group(2)
             continue
         if isinstance(P._parse_item(body), P.Item) or owner is None:
             continue  # already canonical, or outside a known section
         struck = _STRUCK.match(body)
-        m = _LEGACY.match(struck.group(1) if struck else body)
+        inner = struck.group(1) if struck else body
+        noid = _NOID.match(inner)
+        if noid:  # canonical fields, only the id is missing
+            box, rest = noid.groups()
+            cand = f"- [{box}] #{next_id} {rest}"
+            item = P._parse_item(cand)
+            if not isinstance(item, P.Item):
+                skipped += 1
+                continue
+            new_line = cand
+            if (in_done or struck or box == "x") and not item.done_date:
+                item.done, item.done_date = True, today
+                new_line = item.format()  # re-render so the fields keep the canonical order
+            lines[n] = (f"~~{new_line}~~" if struck else new_line) + end
+            next_id += 1
+            converted += 1
+            continue
+        m = _LEGACY.match(inner)
         if not m:
             continue
         done = bool(struck) or m.group(1) == "x" or in_done  # old-done section = done
         what = m.group(2).strip()
         if re.match(r"#\d+\b", what):  # a malformed canonical line: leave it for `check`
             continue
-        if " | " in what or "\r" in what:
+        if " | " in what or "\r" in what or _CONTROL.search(what):
             skipped += 1
             continue
         item = P.Item(next_id, done, today, "A", sub or NO_ACCOUNT, what, "",
@@ -58,7 +127,7 @@ def _convert(text, sections, today):
         lines[n] = item.format() + end
         next_id += 1
         converted += 1
-    return "".join(lines), converted, skipped
+    return "".join(lines), converted, skipped, headings
 
 
 def read_seed(path: Path):
@@ -91,13 +160,34 @@ def _link(text, sections, pairs):
     return doc.render()
 
 
+def _expected_titles(sections):
+    out = ["Minhas.../Mine...", "Concluídas.../Done..."]
+    out += [f"Do {d}.../From {d}..." for _, d in sections.partners]
+    return out
+
+
 def migrate_text(text, cfg, today, pairs=()):
-    """Return (new_text, info). Pure function; the CLI does the I/O."""
+    """Return (new_text, info). Pure function; the CLI does the I/O.
+
+    Raises ``migrate-no-items`` (exit 1) when the file has list lines but no
+    item can be recognised, so an unreadable file is never a silent no-op.
+    """
     sections = P.Sections.from_config(cfg)
-    new, converted, skipped = _convert(text, sections, today)
-    new = _link(new, sections, pairs) if pairs else new
+    new, converted, skipped, headings = _convert(text, sections, today)
     doc = P.Doc.parse(new, sections)
-    return new, {"converted": converted, "skipped": skipped, "counts": doc.counts()}
+    if not doc.items and any(l.startswith("- ") for l in new.splitlines()):
+        found = [h.group(2) for h in (P._HEAD.match(l) for l in new.splitlines())
+                 if h and len(h.group(1)) == 2]
+        raise SecError("migrate-no-items",
+                       "found list lines but no pending section; expected level-2 headings starting with "
+                       + ", ".join(repr(t) for t in _expected_titles(sections))
+                       + "; found: " + (", ".join(repr(f) for f in found) or "none"),
+                       exit_code=EXIT_FINDINGS, expected=_expected_titles(sections), found=found)
+    if pairs:
+        new = _link(new, sections, pairs)
+        doc = P.Doc.parse(new, sections)
+    return new, {"converted": converted, "skipped": skipped, "headings": headings,
+                 "counts": doc.counts()}
 
 
 def _cmd_migrate(args) -> int:
@@ -121,7 +211,8 @@ def _cmd_migrate(args) -> int:
         P._require_current_schema(ctx.config)
         P._save(path, P.Doc.parse(new, P.Sections.from_config(ctx.config)))
     emit({"changed": changed, "diff": diff, "counts": info["counts"],
-          "converted": info["converted"], "skipped": info["skipped"]})
+          "converted": info["converted"], "skipped": info["skipped"],
+          "headings_rewritten": info["headings"]})
     return EXIT_OK
 
 
