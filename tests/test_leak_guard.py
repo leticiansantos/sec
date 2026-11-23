@@ -90,7 +90,7 @@ def test_size_limit():
 
 def test_slack_ids():
     assert rules(leak.scan_text("docs/a.md", f"id {SLACK_ID} here")) == ["slack-id"]
-    for ok in ("UEXAMPLE01", "DEXAMPLE01", "CTEST12345", "DATABRICKS", "CONTRACTS"):
+    for ok in ("UEXAMPLE01", "DEXAMPLE01", "CTEST12345", "PLATFORMS", "CONTRACTS"):
         assert leak.scan_text("docs/a.md", ok) == [], ok
 
 
@@ -220,7 +220,7 @@ def test_history_finds_removed_content_and_messages(make_git_repo):
 def test_history_skips_coauthored_trailer_only(make_git_repo):
     repo = make_git_repo()
     repo.write("docs/a.md", "x\n")
-    trailer = "Co-authored-by: Isaac <no-reply@" + "databricks.com>"
+    trailer = "Co-authored-by: Isaac <no-reply@" + "corp" + ".io>"
     repo.commit_all(f"feat: thing\n\nwhy\n\n{trailer}")
     assert leak.scan_history(repo.path, []) == []
     repo.write("docs/a.md", "y\n")
