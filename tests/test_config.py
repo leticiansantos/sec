@@ -260,3 +260,73 @@ def test_cli_config_check(tmp_path, run_sec):
     r = run_sec("--data", str(bad), "config", "check")
     out = json.loads(r.stdout)
     assert r.returncode == 1 and out["ok"] is False and out["problems"]
+
+
+# ---- config init -------------------------------------------------------------
+
+def init_values(**over):
+    values = {"name": "Ana Exemplo", "slack_user": "UEXAMPLE01", "dm_channel": "DEXAMPLE01",
+              "timezone": "America/Sao_Paulo", "language": "en", "prefix": "sec", "doc_id": "",
+              "partners": [{"key": "parceiro", "display": "Fulano", "role": "AE"}]}
+    values.update(over)
+    return values
+
+
+def test_init_writes_a_loadable_config(tmp_path):
+    d = tmp_path / "d"
+    d.mkdir()
+    config.init_config(d, init_values())
+    cfg = config.load_config(d)
+    assert cfg["user"]["name"] == "Ana Exemplo" and cfg["partners"][0]["role"] == "AE"
+    assert cfg["user"]["language"] == "en"
+
+
+def test_init_quotes_hostile_values(tmp_path):
+    d = tmp_path / "d"
+    d.mkdir()
+    name = 'Ana "Q" \\ Exemploç'
+    config.init_config(d, init_values(name=name, partners=[]))
+    assert config.load_config(d)["user"]["name"] == name
+
+
+def test_init_never_overwrites(tmp_path):
+    d = make_dir(tmp_path)
+    before = (d / "sec.toml").read_text()
+    with pytest.raises(SecError) as e:
+        config.init_config(d, init_values())
+    assert e.value.code == "config-exists" and (d / "sec.toml").read_text() == before
+
+
+@pytest.mark.parametrize("over", [{"slack_user": "nope"}, {"dm_channel": ""}, {"language": "fr"},
+                                  {"partners": [{"key": "Bad Key", "display": "x", "role": ""}]},
+                                  {"name": ""}])
+def test_init_rejects_invalid_values_and_writes_nothing(tmp_path, over):
+    d = tmp_path / "d"
+    d.mkdir()
+    with pytest.raises(SecError) as e:
+        config.init_config(d, init_values(**over))
+    assert e.value.code == "config-invalid" and not (d / "sec.toml").exists()
+
+
+def test_init_refuses_missing_dir_and_repo_dir(tmp_path):
+    with pytest.raises(SecError):
+        config.init_config(tmp_path / "nope", init_values())
+    inside = REPO / "tests" / "_init_probe"
+    inside.mkdir()
+    try:
+        with pytest.raises(SecError) as e:
+            config.init_config(inside, init_values())
+        assert e.value.code == "data-dir-inside-repo"
+    finally:
+        shutil.rmtree(inside)
+
+
+def test_cli_config_init(tmp_path, run_sec):
+    d = tmp_path / "d"
+    d.mkdir()
+    r = run_sec("--data", str(d), "config", "init", "--name", "Ana Exemplo", "--slack-user",
+                "UEXAMPLE01", "--dm-channel", "DEXAMPLE01", "--partner", "parceiro:Fulano:AE")
+    assert r.returncode == 0, r.stderr
+    assert run_sec("--data", str(d), "config", "check").returncode == 0
+    r = run_sec("config", "init", "--name", "A", "--slack-user", "UEXAMPLE01", "--dm-channel", "DEXAMPLE01")
+    assert r.returncode == 2 and json.loads(r.stderr)["error"] == "usage"

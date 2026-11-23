@@ -7,6 +7,7 @@ with personal data cannot leak through an error message.
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
 import tomllib
@@ -326,6 +327,67 @@ def _cmd_config_check(args) -> int:
     return EXIT_FINDINGS if problems else 0
 
 
+def _toml_str(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def render_toml(values: dict[str, Any]) -> str:
+    """``sec.toml`` text for the keys a person chooses (the rest stays default)."""
+    lines = [f"schema = {SCHEMA}", "", "[user]", f"name = {_toml_str(values['name'])}",
+             f"slack_user = {_toml_str(values['slack_user'])}",
+             f"timezone = {_toml_str(values['timezone'])}",
+             f"language = {_toml_str(values['language'])}", "", "[slack]",
+             f"self_dm_channel = {_toml_str(values['dm_channel'])}",
+             f"prefix = {_toml_str(values['prefix'])}"]
+    for partner in values["partners"]:
+        lines += ["", "[[partners]]", f"key = {_toml_str(partner['key'])}",
+                  f"display = {_toml_str(partner['display'])}"]
+        if partner.get("role"):
+            lines.append(f"role = {_toml_str(partner['role'])}")
+    lines += ["", "[pending_doc]", f"google_doc_id = {_toml_str(values['doc_id'])}", ""]
+    return "\n".join(lines)
+
+
+def init_config(data_dir: Path, values: dict[str, Any]) -> Path:
+    """Write a validated ``sec.toml`` into ``data_dir``; never overwrites."""
+    data_dir = Path(data_dir)
+    if not data_dir.is_dir():
+        raise SecError("data-dir-not-found", "the data folder does not exist")
+    if _is_inside(data_dir, REPO_DIR):
+        raise SecError("data-dir-inside-repo", "the data folder must live outside the code repository")
+    target = data_dir / CONFIG_NAME
+    if target.exists():
+        raise SecError("config-exists", f"{CONFIG_NAME} already exists; not overwritten")
+    text = render_toml(values)
+    try:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise SecError("config-invalid", "the values cannot be written as TOML",
+                       problems=[str(exc)]) from exc
+    problems = validate(apply_defaults(raw))
+    if problems:
+        raise SecError("config-invalid", "the values are not valid", problems=problems)
+    target.write_text(text, encoding="utf-8")
+    return target
+
+
+def _parse_partner(spec: str) -> dict[str, str]:
+    key, _, rest = spec.partition(":")
+    display, _, role = rest.partition(":")
+    return {"key": key, "display": display, "role": role}
+
+
+def _cmd_config_init(args) -> int:
+    if not args.data:
+        raise SecError("usage", "config init needs --data DIR (global option, before the command)")
+    values = {"name": args.name, "slack_user": args.slack_user, "dm_channel": args.dm_channel,
+              "timezone": args.timezone, "language": args.language, "prefix": args.prefix,
+              "doc_id": args.doc_id, "partners": [_parse_partner(p) for p in args.partner]}
+    path = init_config(Path(os.path.expanduser(args.data)), values)
+    emit({"path": str(path), "created": True})
+    return 0
+
+
 def register(subparsers) -> None:
     where = subparsers.add_parser("where", help="show the resolved data folder and lock status")
     where.set_defaults(func=_cmd_where)
@@ -333,3 +395,13 @@ def register(subparsers) -> None:
     sub = cfg.add_subparsers(dest="config_command", required=True)
     check = sub.add_parser("check", help="validate sec.toml")
     check.set_defaults(func=_cmd_config_check)
+    init = sub.add_parser("init", help="write a new sec.toml into the --data folder")
+    init.add_argument("--name", required=True)
+    init.add_argument("--slack-user", required=True)
+    init.add_argument("--dm-channel", required=True)
+    init.add_argument("--timezone", default=DEFAULTS["user"]["timezone"])
+    init.add_argument("--language", default=DEFAULTS["user"]["language"])
+    init.add_argument("--prefix", default=DEFAULTS["slack"]["prefix"])
+    init.add_argument("--doc-id", default="")
+    init.add_argument("--partner", action="append", default=[], metavar="KEY:DISPLAY[:ROLE]")
+    init.set_defaults(func=_cmd_config_init)
