@@ -205,7 +205,9 @@ The example values (Ana Exemplo, `UEXAMPLE01`, `DEXAMPLE01`, `parceiro`) are the
 - **The repo must pass its own `leakcheck`.** A test that needs a real-looking Slack ID, a non-example e-mail or a long doc ID builds it at run time (for example `"U0" + "ABCDE1234"`, `"someone@" + "corp" + ".io"`), so no trigger literal sits in a source file. The same applies to `tests/test_leak_guard.py`. There is still no ignore option (A4.5).
 - Never use a real company or person domain in tests, not even as a "bad" example. Use `corp.io`, `evil.org` or `gmail`-like generic providers built at run time.
 - `slack-filter <file>` refuses any path that, after `resolve()`, is not inside `<data>/<paths.state>/tmp/`, including symlinks and `..`: `SecError("path-outside-tmp")`.
-- `add`/`edit` refuse field values that contain a newline or ` | ` (`SecError("invalid-field")`, exit 2, file unchanged). Escaping is not supported.
+- `add`/`edit` refuse field values that contain a newline, ` | `, or any other control character (U+0000–U+001F except tab, and U+007F) (`SecError("invalid-field")`, exit 2, file unchanged). Escaping is not supported. A NUL cannot be passed in argv, so tests of NUL go through the library function, not the CLI.
+- `counts` → `{"open", "partner_open": {key: n}, "done", "struck"}`: `done` counts `[x]` items across all owners; `struck` counts `~~…~~` lines. Items under the done section (`## Concluídas`/`## Done`) have owner `user`.
+- **Write flow for every `/sec` that writes:** `sec.py snapshot` (commits hand edits as `chore: manual edits before sec`, returns `{"pre_commit"}`) → the write (`add`, `done`, ...) → `sec.py commit "sec: ..."`. `commit` never snapshots by itself.
 - The Slack guard denies with exit 2 **or** a JSON `permissionDecision: "deny"`; tests accept both.
 - `hooks/pre-commit` and `hooks/pre-push` find `leak_guard.py` relative to their own location, so `core.hooksPath=hooks` works in a copy of the repo.
 
