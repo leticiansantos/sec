@@ -17,6 +17,7 @@ def run(fixtures_dir, name, seen=()):
 
 @pytest.mark.parametrize("name,n", [
     ("prefix-simple", 1), ("prefix-uppercase", 1), ("file-ref", 1), ("summarized", 1),
+    ("summarized-no-prefix", 1),
     ("no-prefix", 0), ("bot-message", 0), ("subtype", 0), ("thread-reply", 0), ("other-user", 0),
 ])
 def test_single_cases(fixtures_dir, name, n):
@@ -105,3 +106,27 @@ def test_cli_refuses_symlink_and_dotdot_escape(data_dir, fixtures_dir, run_sec, 
         r = run_sec("--data", str(data_dir), "slack-filter", str(arg))
         assert r.returncode == 2 and json.loads(r.stderr)["error"] == "path-outside-tmp"
     assert "buy coffee" in outside.read_text()  # untouched
+
+
+def test_summarized_without_prefix_is_a_candidate_and_never_echoed(fixtures_dir):
+    _, out = run(fixtures_dir, "summarized-no-prefix")
+    (c,) = out["candidates"]
+    assert c["summarized"] is True and c["text"] == ""
+
+
+def test_summarized_from_bot_or_other_user_is_still_ignored():
+    raw = {"messages": [
+        {"user": "UEXAMPLE02", "text": "[MCP_PRIVACY_SUMMARIZED] x", "ts": "1700000000.000100"},
+        {"user": "UEXAMPLE01", "bot_id": "B1", "text": "[MCP_PRIVACY_SUMMARIZED] x", "ts": "1700000000.000200"},
+        {"user": "UEXAMPLE01", "text": "[MCP_PRIVACY_SUMMARIZED] x", "ts": "1700000000.000300",
+         "thread_ts": "1700000000.000100"},
+    ]}
+    _, out = slack.filter_history(raw, CFG, set())
+    assert out["candidates"] == []
+
+
+def test_candidate_text_has_no_prefix(fixtures_dir):
+    _, a = run(fixtures_dir, "prefix-simple")
+    _, b = run(fixtures_dir, "prefix-uppercase")
+    assert a["candidates"][0]["text"] == "Acme - send the demo to Fulano by Friday"
+    assert b["candidates"][0]["text"] == "Globex - prepare the workshop"

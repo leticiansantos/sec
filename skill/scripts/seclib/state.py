@@ -7,6 +7,7 @@ import re
 import shutil
 import tempfile
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -87,7 +88,7 @@ def set_pull(data: dict[str, Any], last_ts: str | None, imported: list[str],
     slack = data["slack"]
     slack["imported_ts"] = _merge(slack.get("imported_ts", []), imported)
     slack["skipped_ts"] = _merge(slack.get("skipped_ts", []), skipped)
-    if last_ts and (not slack.get("last_pull_ts") or float(last_ts) > float(slack["last_pull_ts"])):
+    if last_ts and (not slack.get("last_pull_ts") or Decimal(last_ts) > Decimal(slack["last_pull_ts"])):
         slack["last_pull_ts"] = last_ts
     return data
 

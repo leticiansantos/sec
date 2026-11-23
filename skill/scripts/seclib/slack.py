@@ -36,7 +36,11 @@ def _is_candidate(msg: Any, user: str, rx: re.Pattern[str], seen: set[str]) -> b
     if thread_ts and thread_ts != ts:  # reply inside a thread
         return False
     text = msg.get("text")
-    return isinstance(text, str) and bool(rx.match(text))
+    if not isinstance(text, str):
+        return False
+    # A summarized message may have lost its prefix, so it is always a candidate
+    # (AC-6.7); otherwise a note would be counted as ignored and skipped for good.
+    return MARKER in text or bool(rx.match(text))
 
 
 def _local_time(ts: str, tz: str) -> str:
@@ -54,16 +58,17 @@ def filter_history(raw: dict[str, Any], cfg: dict[str, Any], seen: set[str]) -> 
     rx = prefix_regex(cfg["slack"]["prefix"])
     kept = [m for m in messages if _is_candidate(m, cfg["user"]["slack_user"], rx, seen)]
     tz = cfg["user"]["timezone"]
-    candidates = [
-        {
+    candidates = []
+    for m in kept:
+        summarized = MARKER in m["text"]
+        candidates.append({
             "ts": m["ts"],
             "local_time": _local_time(m["ts"], tz),
-            "text": m["text"],
+            # Never echo a summarized text: we cannot know what it was.
+            "text": "" if summarized else rx.sub("", m["text"], count=1).strip(),
             "has_file_ref": bool(m.get("files")),
-            "summarized": MARKER in m["text"],
-        }
-        for m in kept
-    ]
+            "summarized": summarized,
+        })
     counts = {"total": len(messages), "with_prefix": len(kept), "ignored": len(messages) - len(kept)}
     return kept, {"candidates": candidates, "counts": counts}
 

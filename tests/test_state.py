@@ -77,3 +77,12 @@ def test_cli_roundtrip(data_dir, run_sec):
     (data_dir / "state" / "tmp").mkdir()
     (data_dir / "state" / "tmp" / "x.json").write_text("{}")
     assert json.loads(run_sec(*base, "state", "clean").stdout) == {"removed": ["x.json"]}
+
+
+def test_set_pull_compares_ts_exactly():
+    d = st.default_state(CFG)
+    st.set_pull(d, "1700000000.000101", [], [])
+    st.set_pull(d, "1700000000.000100", [], [])  # 0.000001 older: must not win
+    assert d["slack"]["last_pull_ts"] == "1700000000.000101"
+    st.set_pull(d, "1700000000.000102", [], [])
+    assert d["slack"]["last_pull_ts"] == "1700000000.000102"
