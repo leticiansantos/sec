@@ -145,8 +145,8 @@ All mechanical work is done by `python3 "${CLAUDE_SKILL_DIR}/scripts/sec.py"` (c
 2. Call `mcp__slack__slack_read_api_call` with `conversations.history` on that channel only, `oldest` = baseline, `limit` = `slack.history_limit`. Never another method or channel. If it fails, say so; write nothing and do not move the pointer. If it comes back summarized, narrow `oldest` and `limit` (rule 10).
 3. Write the raw response unchanged to `<state>/tmp/history.json` (the `state` path in `where`), then `sec.py slack-filter <that file>`. Work only from its output; messages without the prefix are only counted.
 4. Preview, always (there is no automatic mode): header with period, total, with prefix, ignored; per note the `local_time`, the text and the proposed destination (pending item, customer info, or both). A note with `has_file_ref`: say "image not importable from Slack: AirDrop it and use `/sec print latest`", keep the note, do not try to download. A note with `summarized: true` (its `text` is empty on purpose) is blocked: say that a note came back summarized and ask the person to narrow the window; it is not imported and the pointer does not move past it. Candidate `text` has the prefix already removed. Ask which to import and which to skip.
-5. `sec.py snapshot` once, then each approved note goes through Capture (skip its own snapshot) with source `Slack self-DM <dd/mm HH:MM> ts=<ts>`; an item from a note uses `--origin S --source "slack ts=<ts>"`.
-6. `sec.py state set-pull --last-ts <ts> --imported <ts>... --skipped <ts>...`: the pointer advances only when every candidate was decided, and never past the first blocked one. Then commit and `sec.py state clean`. Cancel at any point: clean and write nothing.
+5. `sec.py snapshot` once, then each approved note goes through Capture (skip its own snapshot and its own commit) with source `Slack self-DM <dd/mm HH:MM> ts=<ts>`; an item from a note uses `--origin S --source "slack ts=<ts>"`.
+6. `sec.py state set-pull --last-ts <ts> --imported <ts>... --skipped <ts>...`: the pointer advances only when every candidate was decided, and never past the first blocked one. Then ONE `sec.py commit "sec: pull <N> notes"` for the whole batch (so `undo` reverts the pull as a unit) and `sec.py state clean`. Cancel at any point: clean and write nothing.
 
 ## Import (Google Doc list)
 
@@ -155,16 +155,16 @@ All mechanical work is done by `python3 "${CLAUDE_SKILL_DIR}/scripts/sec.py"` (c
 - [ ] 2 version check
 - [ ] 3 export and parse
 - [ ] 4 match and preview in 4 groups
-- [ ] 5 confirm and write
-- [ ] 6 record version
+- [ ] 5 snapshot and write items
+- [ ] 6 record version, one commit, clean
 ```
 
 1. `pending_doc.google_doc_id` empty: say "not configured" and how to set it; stop.
 2. `mcp__google__drive_file_get` for the version. Equal to `gdoc.last_version` in `sec.py state get`: "no changes", stop.
 3. `mcp__google__docs_document_export_as_markdown`, write unchanged to `<state>/tmp/gdoc.md`, then `sec.py gdoc-parse <file>`. Read only; never edit the doc. If summarized, re-export a smaller scope (one tab, or `docs_document_get` over a paragraph range); still summarized: stop with "the doc came back summarized by the privacy filter; nothing imported", and do not change `last_version`.
 4. Match each parsed line to existing items (`sec.py list --all`): a struck line is done; a `fup (<key>)` line makes two linked items (the person's and the partner's), never merged; keep the original record date. Preview four groups: new, now done, gone from the doc (flagged, not deleted), pairs. Items the person hand-edited since the last import show as conflicts and are not overwritten. Nothing is written before the OK.
-5. `sec.py snapshot`, then write through `sec.py add/done` with `--origin D`; commit.
-6. `sec.py state set-gdoc --version <v>`; commit; `sec.py state clean`. Importing twice changes nothing.
+5. `sec.py snapshot`, then write through `sec.py add/done` with `--origin D`. Do not commit yet.
+6. `sec.py state set-gdoc --version <v>`, then ONE `sec.py commit "sec: import doc v<N>"` for the whole batch, so `undo` reverts the import as a unit. Then `sec.py state clean`. Importing twice changes nothing.
 
 ## Never
 
