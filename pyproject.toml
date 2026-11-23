@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sec"
+version = "0.1.0"
+description = "Local personal-assistant skill for Claude Code (code only; data lives elsewhere)"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools]
+# Nothing is packaged: the skill runs from skill/scripts/ via sec.py.
+packages = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["skill/scripts"]
+addopts = "-q"
