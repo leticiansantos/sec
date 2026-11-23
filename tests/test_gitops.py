@@ -24,6 +24,8 @@ def data(tmp_path):
     git(d, "config", "user.email", "t@example.com")
     git(d, "config", "core.hooksPath", "/dev/null")
     (d / "pendencias.md").write_text("# Pendencias\n")
+    (d / "sec.toml").write_text('schema = 1\n[user]\nname = "Fulano"\nslack_user = "UEXAMPLE01"\n'
+                                '[slack]\nself_dm_channel = "DEXAMPLE01"\n')
     git(d, "add", "-A")
     git(d, "commit", "-qm", "init")
     return d
@@ -187,13 +189,10 @@ def test_week_window_and_filter(data):
     assert items[0]["files"] == ["new.md"]
 
 
-# ---- CLI (load_context patched until config.py lands)
+# ---- CLI (real config from the synthetic sec.toml)
 @pytest.fixture
 def cli(data, monkeypatch, capsys):
-    from seclib import Context
     import sec
-    monkeypatch.setattr(gitops, "load_context",
-                        lambda override=None: Context(data, {"paths": {}}, "test"))
 
     def run(*argv):
         code = sec.main(["--data", str(data), *argv])
@@ -240,3 +239,17 @@ def test_cli_undo_refusal_json(data, cli):
     (data / "a.md").write_text("hand\n")
     code, out, err = cli("undo")
     assert code == 2 and err["error"] == "undo-manual-edits" and err["details"] == {"files": ["a.md"]}
+
+
+def test_cli_week_lists_commits_done_and_opened(data, cli):
+    today = datetime.now().astimezone().date().isoformat()
+    (data / "pendencias.md").write_text(
+        "## Minhas (Fulano)\n"
+        f"- [x] #1 {today} (A) | Acme | Feita | — | feito {today}\n"
+        "- [ ] #2 2020-01-01 (A) | Acme | Velha | —\n")
+    gitops.commit(data, "sec: week")
+    code, out, _ = cli("week")
+    assert code == 0 and [c["subject"] for c in out["commits"]] == ["sec: week"]
+    assert [i["id"] for i in out["done"]] == [1] and [i["id"] for i in out["opened"]] == [1]
+    code, out, _ = cli("week", "--since", "2019-01-01")
+    assert [i["id"] for i in out["opened"]] == [1, 2]
