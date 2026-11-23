@@ -201,6 +201,14 @@ The example values (Ana Exemplo, `UEXAMPLE01`, `DEXAMPLE01`, `parceiro`) are the
 - `run_sec(*args, env=None, cwd=None, input=None)` → `subprocess.CompletedProcess` of `python sec.py ...`.
 - Fixture layout (T3): `tests/fixtures/data/` (one full data folder, 1 partner), `tests/fixtures/variants/` (`sec-0-partners.toml`, `sec-2-partners.toml`, matching `pendencias-*.md`), `tests/fixtures/slack/*.json` (history cases from A7), `tests/fixtures/gdoc/*.md` (exports). Images only as `synthetic-*`.
 
+### 5.1 Rules for tests that need "bad" values (decided at T18 review)
+- **The repo must pass its own `leakcheck`.** A test that needs a real-looking Slack ID, a non-example e-mail or a long doc ID builds it at run time (for example `"U0" + "ABCDE1234"`, `"someone@" + "corp" + ".io"`), so no trigger literal sits in a source file. The same applies to `tests/test_leak_guard.py`. There is still no ignore option (A4.5).
+- Never use a real company or person domain in tests, not even as a "bad" example. Use `corp.io`, `evil.org` or `gmail`-like generic providers built at run time.
+- `slack-filter <file>` refuses any path that, after `resolve()`, is not inside `<data>/<paths.state>/tmp/`, including symlinks and `..`: `SecError("path-outside-tmp")`.
+- `add`/`edit` refuse field values that contain a newline or ` | ` (`SecError("invalid-field")`, exit 2, file unchanged). Escaping is not supported.
+- The Slack guard denies with exit 2 **or** a JSON `permissionDecision: "deny"`; tests accept both.
+- `hooks/pre-commit` and `hooks/pre-push` find `leak_guard.py` relative to their own location, so `core.hooksPath=hooks` works in a copy of the repo.
+
 ## 6. Merge flow
 
 1. Work on your branch in your worktree, small commits, Conventional Commits, the `Co-authored-by:` trailer line given in the run instructions.
