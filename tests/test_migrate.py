@@ -99,9 +99,10 @@ def test_item_with_pipe_is_skipped_not_corrupted():
     assert info["skipped"] == 1 and "- [ ] a | b" in new and "#1 " in new
 
 
-def test_lines_outside_known_sections_untouched():
-    text = "## Rascunho\n- [ ] not mine\n"
-    assert run(text)[0] == text
+def test_lines_outside_known_sections_untouched_when_others_exist():
+    text = "## Minhas (Fulano)\n- [ ] mine\n\n## Rascunho\n- [ ] not mine\n"
+    new, info = run(text)
+    assert new.endswith("## Rascunho\n- [ ] not mine\n") and info["converted"] == 1
 
 
 def test_mixed_file_keeps_existing_ids():
@@ -187,3 +188,144 @@ def test_seed_hash_ids_are_not_comments(tmp_path):
 def test_cli_date_is_validated(cli):
     code, _, err = cli("migrate", "--date", "yesterday")
     assert code == 2 and err["error"] == "bad-date" and cli.path.read_text() == LEGACY
+
+
+# ---- T21: legacy headings with suffixes, pipe-form lines without id, free-text done lines
+CFG_NAME = {**CFG, "user": {**CFG["user"], "name": "Fulano da Silva"}}
+
+LEGACY_SUFFIX = """# Pendências
+
+## Minhas (Fulano)
+
+### Acme
+- [ ] 2026-11-23 (A) | Acme › Projeto X | Send the demo | sexta | par #3
+- [x] 2026-11-20 (D) | Acme | Review the draft | —
+- [ ] 2026-11-21 (S) | Acme | Check the log | — | par #1 | fonte slack ts=1700000000.000100
+
+## Do Parceiro (só acompanhar; não são suas)
+
+- Confirm the kickoff date
+- Send the proposal
+
+## Concluídas (riscadas no doc)
+
+- [x] Acme: thing done
+- Globex: another thing done
+~~- [ ] Globex: struck thing~~
+"""
+
+
+def run2(text=LEGACY_SUFFIX, cfg=CFG_NAME, pairs=()):
+    return migrate.migrate_text(text, cfg, "2026-11-23", pairs)
+
+
+def test_suffixed_headings_are_rewritten_to_canonical_titles():
+    new, info = run2()
+    heads = [l for l in new.splitlines() if l.startswith("## ")]
+    assert heads == ["## Minhas (Fulano da Silva)", "## Do Parceiro (só acompanhar)", "## Concluídas"]
+    assert info["headings"] == 3
+
+
+def test_suffix_fixture_counts_owners_and_check():
+    new, info = run2()
+    d = Doc.parse(new, Sections.from_config(CFG_NAME))
+    assert d.check() == []
+    owners = [(i.id, i.owner, i.done) for i in d.items]
+    assert owners == [(1, "user", False), (2, "user", True), (3, "user", False),
+                      (4, "parceiro", False), (5, "parceiro", False),
+                      (6, "user", True), (7, "user", True), (8, "user", True)]
+    assert info["counts"] == {"open": 2, "partner_open": {"parceiro": 2}, "done": 4, "struck": 0}
+
+
+def test_pipe_form_gets_id_and_keeps_every_field_in_order():
+    new, _ = run2()
+    lines = new.splitlines()
+    assert "- [ ] #1 2026-11-23 (A) | Acme › Projeto X | Send the demo | sexta | par #3" in lines
+    assert "- [ ] #3 2026-11-21 (S) | Acme | Check the log | — | par #1 | fonte slack ts=1700000000.000100" in lines
+    # a pipe-form done line without 'feito' gets one, in canonical order
+    assert "- [x] #2 2026-11-20 (D) | Acme | Review the draft | — | feito 2026-11-23" in lines
+
+
+def test_plain_partner_bullets_become_open_partner_items():
+    d = Doc.parse(run2()[0], Sections.from_config(CFG_NAME))
+    assert [(i.what, i.owner, i.done, i.account) for i in d.items if i.owner == "parceiro"] == [
+        ("Confirm the kickoff date", "parceiro", False, "—"),
+        ("Send the proposal", "parceiro", False, "—")]
+
+
+def test_free_text_done_lines_keep_text_and_get_id_and_date():
+    d = Doc.parse(run2()[0], Sections.from_config(CFG_NAME))
+    done = [i for i in d.items if i.id >= 6]
+    assert [i.what for i in done] == ["Acme: thing done", "Globex: another thing done",
+                                      "Globex: struck thing"]
+    assert all(i.done and i.done_date == "2026-11-23" and i.date == "2026-11-23" for i in done)
+
+
+def test_suffix_fixture_second_run_is_noop_and_roundtrips():
+    new, _ = run2()
+    again, info = run2(new)
+    assert again == new and info["converted"] == 0 and info["headings"] == 0
+    d = Doc.parse(new, Sections.from_config(CFG_NAME))
+    assert d.render() == new
+
+
+def test_english_and_mixed_language_headings():
+    cfg_en = {**CFG_NAME, "user": {**CFG_NAME["user"], "language": "en"}}
+    text = "## Mine (anything here)\n- [ ] a\n## From Parceiro (note)\n- b\n## Done (struck in the doc)\n- [x] c\n"
+    new, _ = run2(text, cfg_en)
+    assert [l for l in new.splitlines() if l.startswith("## ")] == \
+        ["## Mine (Fulano da Silva)", "## From Parceiro (track only)", "## Done"]
+    # pt headings under an en config are still recognised, and rewritten to en
+    new2, _ = run2("## Minhas (x)\n- [ ] a\n", cfg_en)
+    assert new2.startswith("## Mine (Fulano da Silva)\n")
+
+
+def test_canonical_headings_in_other_language_are_left_alone():
+    text = "## Mine (Fulano da Silva)\n- [ ] a\n"
+    assert run2(text)[0].startswith("## Mine (Fulano da Silva)\n")  # pt config, en heading: no churn
+
+
+def test_prefix_needs_a_word_boundary():
+    # "Minhas" must not match "Minhasxyz"; "Do Parceiro" must not match "Do Parceiros Outros"
+    text = "## Minhasxyz\n- [ ] a\n## Do Parceiros Outros\n- b\n"
+    with pytest.raises(SecError) as e:
+        run2(text)
+    assert e.value.code == "migrate-no-items"
+
+
+def test_no_items_is_a_clear_error_not_a_silent_noop():
+    text = "# Pendências\n\n## Rascunho\n- [ ] one\n- two\n\n## Outra coisa\n- three\n"
+    with pytest.raises(SecError) as e:
+        run2(text)
+    err = e.value
+    assert err.code == "migrate-no-items" and err.exit_code == 1
+    assert err.details["found"] == ["Rascunho", "Outra coisa"]
+    assert any(t.startswith("Minhas") for t in err.details["expected"])
+    assert "Rascunho" in err.message and "Minhas" in err.message and "Do Parceiro" in err.message
+
+
+def test_file_without_list_lines_is_still_a_plain_noop():
+    text = "# Pendências\n\nNothing here yet.\n"
+    assert run2(text)[0] == text
+
+
+def test_cli_no_items_exits_1_with_json_error(cli):
+    cli.path.write_text("## Rascunho\n- [ ] one\n")
+    code, out, err = cli("migrate", "--dry-run")
+    assert (code, out, err and err["error"]) == (1, None, "migrate-no-items"), err
+    assert err["error"] == "migrate-no-items" and err["details"]["found"] == ["Rascunho"]
+    assert cli.path.read_text() == "## Rascunho\n- [ ] one\n"
+
+
+def test_cli_suffix_file_dry_run_then_real_run(cli):
+    cli.path.write_text(LEGACY_SUFFIX)
+    (cli.path.parent / "links-seed.txt").unlink()  # the file already carries its own pair
+    toml = cli.path.parent / "sec.toml"
+    toml.write_text(toml.read_text().replace('name = "Fulano"', 'name = "Fulano da Silva"'))
+    code, out, _ = cli("migrate", "--dry-run", "--date", "2026-11-23")
+    assert code == 0 and out["changed"] and out["converted"] == 8 and out["headings_rewritten"] == 3
+    assert out["counts"] == {"open": 2, "partner_open": {"parceiro": 2}, "done": 4, "struck": 0}
+    assert cli.path.read_text() == LEGACY_SUFFIX
+    cli("migrate", "--date", "2026-11-23")
+    assert cli("check")[1]["ok"]
+    assert cli("migrate")[1]["changed"] is False
