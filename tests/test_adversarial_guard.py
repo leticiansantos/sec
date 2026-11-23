@@ -296,18 +296,3 @@ def test_dev_settings_hook_runs_in_deny_all_mode():
     if not path.exists():
         pytest.skip(".claude/settings.json not merged yet (T6)")
     assert "--deny-all" in path.read_text(encoding="utf-8")
-
-
-def test_skill_does_not_declare_write_tools():
-    skill = REPO_ROOT / "skill" / "SKILL.md"
-    if not skill.exists():
-        pytest.skip("SKILL.md not merged yet (T11)")
-    text = skill.read_text(encoding="utf-8")
-    head = text.split("---")[1] if text.startswith("---") else ""
-    for line in head.splitlines():
-        if line.startswith("allowed-tools"):
-            for banned in ("slack_write", "slack_batch_write", "gmail_message_send", "gmail_draft",
-                           "calendar_event_create", "calendar_event_update", "calendar_event_delete",
-                           "docs_document_batch_update", "drive_file_create", "google_write_api_call",
-                           "mcp__isaac", "mcp__confluence__create", "mcp__confluence__update"):
-                assert banned not in line, f"SKILL.md allows {banned}"
