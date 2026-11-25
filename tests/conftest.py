@@ -22,17 +22,45 @@ GIT_ENV = {
 }
 
 
+def _no_data_dir(tmp_path_factory) -> str:
+    """A path that never exists: SEC_DATA_DIR points here so a test cannot resolve a real folder."""
+    return str(tmp_path_factory.getbasetemp() / "no-data-dir")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def real_data_folder_is_unreachable(tmp_path_factory):
+    """Fail the whole run if the isolation below could still resolve a folder outside the tmp base.
+
+    Runs with the same environment ``isolated_env`` builds, never with the real HOME.
+    """
+    from seclib import SecError, config
+
+    base = tmp_path_factory.getbasetemp().resolve()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("HOME", str(tmp_path_factory.mktemp("guard-home")))
+        mp.setenv("SEC_DATA_DIR", _no_data_dir(tmp_path_factory))
+        for key in ("CLAUDE_PROJECT_DIR", "XDG_CONFIG_HOME"):
+            mp.delenv(key, raising=False)
+        try:
+            path, source = config.resolve_data_dir(None)
+        except SecError as err:
+            assert err.code == "data-dir-not-found", err.code
+        else:
+            assert base in path.parents, f"the test isolation resolves {path} (via {source}), outside {base}"
+    yield
+
+
 @pytest.fixture(autouse=True)
 def isolated_env(tmp_path_factory, monkeypatch):
     """Keep every test away from the real machine state.
 
     HOME points to an empty tmp dir (so ``~/.config/sec/path`` and the
-    user's global git config are never read), and the data-folder variables
-    are unset. Tests that need them set them explicitly.
+    user's global git config are never read), SEC_DATA_DIR points to a path that
+    does not exist and the other data-folder variables are unset. Tests that need them set them explicitly.
     """
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.delenv("SEC_DATA_DIR", raising=False)
+    monkeypatch.setenv("SEC_DATA_DIR", _no_data_dir(tmp_path_factory))   # never exists: resolves nothing
     monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
     monkeypatch.delenv("SEC_ALLOW_PUSH", raising=False)
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)

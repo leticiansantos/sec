@@ -349,7 +349,17 @@ setup_data() {
   local pend_before=0
   # files just seeded by --demo count as new, so the end-to-end test runs
   if [ "${DEMO_SEEDED:-0}" = 0 ] && has_legacy_md; then pend_before=1; fi
-  created=$(secd scaffold | "$PY" -c 'import json, sys; print("\n".join(json.load(sys.stdin)["created"]))')
+  local scaf code
+  if ! scaf=$(secd scaffold 2>&1); then
+    code=$(printf '%s' "$scaf" | json_get error 2>/dev/null || true)
+    if [ "$code" = upgrade-required ]; then
+      die "a pasta de dados está num formato antigo; rode: install.sh --update" \
+          "the data folder is in an older format; run: install.sh --update"
+    fi
+    printf '%s\n' "$scaf" >&2
+    exit 2
+  fi
+  created=$(printf '%s' "$scaf" | "$PY" -c 'import json, sys; print("\n".join(json.load(sys.stdin)["created"]))')
   if [ "$fresh" = 1 ] || ! gitd rev-parse --verify -q HEAD >/dev/null; then
     gitd add -A
     gitd commit -q -m "chore: install sec"
@@ -482,6 +492,15 @@ update_schema() {
   warn_old_paths
 }
 
+update_gitignore() { # sec.db must be ignored before the upgrade commit (git add -A would take it)
+  local changed
+  changed=$(ensure_gitignore)
+  [ "$changed" = 1 ] || return 0
+  gitd add -- .gitignore
+  gitd commit -q -m "chore: update sec install files" -- .gitignore
+  say ".gitignore atualizado (sec.db fica fora do git)" ".gitignore updated (sec.db stays out of git)"
+}
+
 run_update() {
   [ -f "$DATA/sec.toml" ] && [ -e "$DATA/.git" ] ||
     die "nada para atualizar em $DATA: rode install.sh primeiro" "nothing to update in $DATA: run install.sh first"
@@ -491,6 +510,7 @@ run_update() {
   setup_venv
   ensure_data_guard
   setup_link
+  update_gitignore
   update_schema
   setup_lock
   write_pointer
