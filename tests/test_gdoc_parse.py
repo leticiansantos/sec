@@ -8,6 +8,13 @@ from seclib import SecError, gdoc
 
 KEYS = ["parceiro", "outro"]
 
+@pytest.fixture
+def data_dir(data_dir):
+    """Shared fixture upgraded to schema 2 (sec.db + sec.sql)."""
+    from v2_helpers import to_v2
+    return to_v2(data_dir)
+
+
 
 def parsed(fixtures_dir, name="export-basic"):
     return gdoc.parse((fixtures_dir / "gdoc" / f"{name}.md").read_text(), KEYS)["lines"]

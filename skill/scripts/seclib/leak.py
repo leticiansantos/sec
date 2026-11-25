@@ -8,7 +8,10 @@ Keeps personal data out of the code repository. Rules:
 3. Generic patterns: Slack IDs, e-mails outside example.com/.org, long
    Google Doc IDs.
 4. The person's own values, built at run time from the resolved data
-   folder and never stored: name, Slack IDs, doc id, partners, clients.
+   folder and never stored: name, Slack IDs, doc id, partners, clients
+   (read from ``sec.db``/``sec.sql`` and from any v1 md file still on disk).
+5. ``sec.db``, ``sec.sql`` and journals never enter the repo, except a
+   synthetic ``tests/fixtures/**/sec.sql``.
 
 A finding never carries a full sensitive value: ``excerpt`` is masked.
 There is no ignore option. Anything unexpected raises, which callers treat
@@ -16,7 +19,9 @@ as a failure (fail closed).
 """
 from __future__ import annotations
 
+import json
 import re
+import sqlite3
 import subprocess
 import sys
 import unicodedata
@@ -116,12 +121,15 @@ def _accounts_names(text: str) -> list[str]:
     return out
 
 
+_ALIASES_LINE = re.compile(r"^\s*aliases[^:]*:", re.I)   # same rule as migrate's preamble reader
+
+
 def _client_file_names(text: str) -> list[str]:
     out: list[str] = []
     for line in text.splitlines():
         if line.startswith("# "):
             out.append(line[2:].strip())
-        elif line.lower().startswith("aliases:"):
+        elif _ALIASES_LINE.match(line):
             out.extend(_split_list(line.split(":", 1)[1]))
     return out
 
@@ -137,6 +145,37 @@ def _read_optional(path: Path) -> str | None:
         raise SecError("personal-source-unreadable",
                        f"cannot read {path.name} for the personal-value rules",
                        exit_code=1, file=path.name) from exc
+
+
+def _db_client_names(data_dir: Path) -> list[str] | None:
+    """Client names, titles and aliases from ``sec.db`` / ``sec.sql`` (read mode, never writes).
+
+    ``None`` when the folder has neither file (an un-migrated folder: the caller
+    falls back to the md readers). A db that exists but cannot be read raises:
+    it must not silently weaken the rules.
+    """
+    from . import db  # noqa: PLC0415
+
+    if not (data_dir / db.DB_NAME).exists() and not (data_dir / db.SQL_NAME).exists():
+        return None
+    try:
+        conn = db.connect(data_dir)
+        try:
+            rows = conn.execute("SELECT name, title, aliases, preamble FROM clients").fetchall()
+            bodies = [b for (b,) in conn.execute("SELECT body FROM kb_docs WHERE path = 'knowledge/accounts.md'")]
+        finally:
+            conn.close()
+        out: list[str] = []
+        for name, title, aliases, preamble in rows:
+            out += [name, title or "", *json.loads(aliases)]
+            out += _client_file_names(preamble or "")
+        for body in bodies:  # a real accounts index is imported verbatim as a kb doc: same rule as v1
+            out += _accounts_names(body)
+        return out
+    except (SecError, sqlite3.Error, ValueError, TypeError, OSError) as exc:
+        raise SecError("personal-source-unreadable",
+                       "cannot read sec.db/sec.sql for the personal-value rules",
+                       exit_code=1, file=db.DB_NAME) from exc
 
 
 def personal_patterns(ctx) -> list[str]:
@@ -157,6 +196,11 @@ def personal_patterns(ctx) -> list[str]:
             cfg["pending_doc"]["google_doc_id"]]
     for p in cfg["partners"]:
         raw += [p["key"], p["display"], *(t for t in p["display"].split() if len(t) >= 4)]
+    # Protect from every source that holds client names: the db AND any v1 md file still on disk
+    # (an install that was not adopted, a failed migrate, a folder caught mid-install).
+    db_names = _db_client_names(ctx.data_dir)
+    if db_names is not None:
+        raw += db_names
     text = _read_optional(ctx.path("accounts"))
     if text is not None:
         raw += _accounts_names(text)
@@ -251,10 +295,20 @@ def scan_text(path: str, text: str, personal: list[str] | None = None,
     return out
 
 
+def _is_data_file(path: str) -> bool:
+    """sec.db, sec.sql and their journals are the person's data; only synthetic fixtures may hold one."""
+    name = PurePosixPath(path).name.lower()
+    if not (name.startswith("sec.sql") or name.startswith("sec.db")):    # also sec.sql.bak, sec.db-wal...
+        return False
+    return not (name == "sec.sql" and path.startswith("tests/fixtures/"))
+
+
 def _path_findings(path: str, shown: str, rx) -> list[Finding]:
     out: list[Finding] = []
     if not path_allowed(path):
         out.append(_finding(shown, 0, "path-not-allowed", path))
+    elif _is_data_file(path):
+        out.append(_finding(shown, 0, "data-file-not-allowed", path))
     if rx is not None:
         for m in rx.finditer(_fold(path)):
             out.append(_finding(shown, 0, "personal-value", m.group(0)))

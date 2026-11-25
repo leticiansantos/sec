@@ -1,17 +1,17 @@
-"""Pull/import state file (``<state>/sec-state.json``) and the tmp dir. CONTRACTS §3.7, §4.3."""
+"""Pull/import state (table ``state`` in sec.db) and the tmp dir. CONTRACTS v2 §3.3."""
 from __future__ import annotations
 
+import contextlib
 import json
-import os
 import re
 import shutil
-import tempfile
+import sqlite3
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from . import EXIT_OK, SecError, emit, load_context
+from . import EXIT_OK, SecError, db, emit, load_context
 
 STATE_FILE = "sec-state.json"
 STATE_VERSION = 1
@@ -37,36 +37,44 @@ def default_state(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def state_path(state_dir: Path) -> Path:
+    """The v1 state file. Only the migration reads it; v2 keeps state in ``sec.db``."""
     return state_dir / STATE_FILE
 
 
-def load_state(state_dir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
-    """Read the state file; a missing file gives the default (nothing is written)."""
-    path = state_path(state_dir)
-    if not path.exists():
-        return default_state(cfg)
+def parse_state_json(text: str) -> dict[str, Any]:
+    """Validate the v1 JSON text (used by the migration)."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SecError("state-invalid", f"cannot read {path.name}: {exc}", path=str(path)) from exc
-    if not isinstance(data, dict) or not isinstance(data.get("slack"), dict) \
-            or not isinstance(data.get("gdoc"), dict):
-        raise SecError("state-invalid", "state file has an unexpected shape", path=str(path))
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise SecError("state-invalid", f"cannot read {STATE_FILE}: {exc}") from exc
+    _check_shape(data)
     return data
 
 
-def save_state(state_dir: Path, data: dict[str, Any]) -> None:
-    """Atomic write: temp file in the same directory, then ``os.replace``."""
-    state_dir.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=".sec-state-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
-        os.replace(tmp, state_path(state_dir))
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+def _check_shape(data: Any) -> None:
+    if not isinstance(data, dict) or not isinstance(data.get("slack"), dict) \
+            or not isinstance(data.get("gdoc"), dict):
+        raise SecError("state-invalid", "state has an unexpected shape")
+
+
+def load_state(conn: sqlite3.Connection, cfg: dict[str, Any]) -> dict[str, Any]:
+    """State rows as the v1 object; keys with no row come from the defaults."""
+    data = default_state(cfg)
+    for key, value in conn.execute("SELECT key, value FROM state ORDER BY key"):
+        try:
+            data[key] = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise SecError("state-invalid", f"state key {key!r} is not valid JSON: {exc}") from exc
+    _check_shape(data)
+    return data
+
+
+def save_state(conn: sqlite3.Connection, data: dict[str, Any]) -> None:
+    """Replace the state rows with ``data`` (call inside ``db.write``)."""
+    _check_shape(data)
+    rows = [(k, db.canonical_json(v)) for k, v in data.items()]
+    conn.execute("DELETE FROM state")
+    conn.executemany("INSERT INTO state(key, value) VALUES(?, ?)", rows)
 
 
 def _check_ts(values: list[str]) -> None:
@@ -128,15 +136,16 @@ def require_in_tmp(state_dir: Path, file: str) -> Path:
 
 def _cmd_get(args) -> int:
     ctx = load_context(args.data)
-    emit(load_state(ctx.path("state"), ctx.config))
+    with contextlib.closing(db.connect(ctx.data_dir)) as conn:
+        emit(load_state(conn, ctx.config))
     return EXIT_OK
 
 
 def _cmd_set_pull(args) -> int:
     ctx = load_context(args.data)
-    sdir = ctx.path("state")
-    data = set_pull(load_state(sdir, ctx.config), args.last_ts, args.imported, args.skipped)
-    save_state(sdir, data)
+    with db.write(ctx.data_dir) as conn:
+        data = set_pull(load_state(conn, ctx.config), args.last_ts, args.imported, args.skipped)
+        save_state(conn, data)
     emit(data["slack"])
     return EXIT_OK
 
@@ -145,10 +154,10 @@ def _cmd_set_gdoc(args) -> int:
     from zoneinfo import ZoneInfo  # noqa: PLC0415
 
     ctx = load_context(args.data)
-    sdir = ctx.path("state")
     now = datetime.now(ZoneInfo(ctx.config["user"]["timezone"]))
-    data = set_gdoc(load_state(sdir, ctx.config), args.version, now)
-    save_state(sdir, data)
+    with db.write(ctx.data_dir) as conn:
+        data = set_gdoc(load_state(conn, ctx.config), args.version, now)
+        save_state(conn, data)
     emit(data["gdoc"])
     return EXIT_OK
 

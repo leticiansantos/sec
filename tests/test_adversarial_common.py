@@ -19,7 +19,7 @@ SEC_PY = REPO_ROOT / "skill" / "scripts" / "sec.py"
 SELF_DM = "DEXAMPLE01"
 SLACK_USER = "UEXAMPLE01"
 
-SEC_TOML = f"""schema = 1
+SEC_TOML = f"""schema = 2
 
 [user]
 name = "Ana Exemplo"
@@ -50,14 +50,40 @@ PENDING_TEMPLATE = """# Pending
 """
 
 
-def make_data_dir(root: Path, toml: str = SEC_TOML, pending: str = PENDING_TEMPLATE) -> Path:
+def make_md_data_dir(root: Path, toml: str = SEC_TOML, pending: str = PENDING_TEMPLATE) -> Path:
+    """An un-migrated (schema 1) folder with Markdown files only."""
     data = root / "data"
     data.mkdir(parents=True, exist_ok=True)
-    (data / "sec.toml").write_text(toml, encoding="utf-8")
+    (data / "sec.toml").write_text(toml.replace("schema = 2", "schema = 1"), encoding="utf-8")
     (data / "pendencias.md").write_text(pending, encoding="utf-8")
     (data / "knowledge" / "clients").mkdir(parents=True, exist_ok=True)
     (data / "knowledge" / "accounts.md").write_text("# Accounts\n", encoding="utf-8")
     (data / "state").mkdir(exist_ok=True)
+    return data
+
+
+def make_data_dir(root: Path, toml: str = SEC_TOML, clients: tuple[tuple[str, tuple[str, ...]], ...] = (),
+                  with_item: bool = True) -> Path:
+    """A schema 2 folder: ``sec.toml``, ``sec.sql`` (one open item unless ``with_item=False``), ``state/``.
+
+    ``clients`` is ``((name, (alias, ...)), ...)``, stored in the ``clients`` table.
+    """
+    from seclib import db  # noqa: PLC0415
+
+    data = root / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    (data / "sec.toml").write_text(toml, encoding="utf-8")
+    (data / "state").mkdir(exist_ok=True)
+    db.init(data)
+    with db.write(data) as conn:
+        if with_item:
+            conn.execute("INSERT INTO items VALUES(1,'user',0,0,0,'2026-11-20','A','Acme','Platform',"
+                         "'Send the demo to Fulano','no deadline',NULL,NULL,NULL,'Acme')")
+        for name, aliases in clients:
+            slug = "".join(c if c.isalnum() else "-" for c in name.lower()).strip("-")
+            conn.execute("INSERT INTO clients VALUES(?,?,?,?,?)",
+                         (slug, name, db.canonical_json(list(aliases)), name,
+                          "Aliases: " + ", ".join(aliases) if aliases else ""))
     return data
 
 

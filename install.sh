@@ -111,6 +111,32 @@ v = json.load(sys.stdin).get(sys.argv[1])
 print("" if v is None else v)' "$1"
 }
 
+json_counts() { # json_counts KEY < json: "items=3 clients=2 ..." from the integer values of an object
+  "$PY" -c 'import json, sys
+d = json.load(sys.stdin).get(sys.argv[1]) or {}
+print(" ".join(f"{k}={v}" for k, v in d.items() if isinstance(v, int) and not isinstance(v, bool)))' "$1"
+}
+
+has_legacy_md() { # 0 when the data folder still holds v1 Markdown data (pending file or knowledge docs)
+  [ -f "$DATA/$(sec_path pending)" ] && return 0
+  [ -d "$DATA/knowledge" ] || return 1
+  [ -n "$(find "$DATA/knowledge" -name '*.md' -type f -not -path '*/assets/*' -print -quit)" ]
+}
+
+warn_old_paths() { # read-only: tell the person which CLAUDE.md lines still name the removed md files
+  local f hits any=0
+  for f in "$DATA/CLAUDE.md" "$DATA/CLAUDE.local.md"; do
+    [ -f "$f" ] || continue
+    hits=$(grep -nE 'pendencias\.md|knowledge/' "$f" | head -n 10 || true)
+    [ -n "$hits" ] || continue
+    if [ "$any" = 0 ]; then
+      say "aviso: estes arquivos ainda citam os .md removidos (o sec não os altera). Troque por: sec.py kb show <caminho>, sec.py client <nome> --md, sec.py list --all"           "warning: these files still mention the removed .md files (sec does not edit them). Use instead: sec.py kb show <path>, sec.py client <name> --md, sec.py list --all" >&2
+      any=1
+    fi
+    printf '%s\n' "$hits" | sed "s|^|  $(basename "$f"):|" >&2
+  done
+}
+
 relpath() { "$PY" -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$1" "$2"; }
 
 gitd() { # git in the data folder, with a fallback identity only when none is set
@@ -322,8 +348,18 @@ setup_data() {
   changed=$(ensure_gitignore)
   local pend_before=0
   # files just seeded by --demo count as new, so the end-to-end test runs
-  if [ "${DEMO_SEEDED:-0}" = 0 ] && [ -f "$DATA/$(sec_path pending)" ]; then pend_before=1; fi
-  created=$(secd scaffold | "$PY" -c 'import json, sys; print("\n".join(json.load(sys.stdin)["created"]))')
+  if [ "${DEMO_SEEDED:-0}" = 0 ] && has_legacy_md; then pend_before=1; fi
+  local scaf code
+  if ! scaf=$(secd scaffold 2>&1); then
+    code=$(printf '%s' "$scaf" | json_get error 2>/dev/null || true)
+    if [ "$code" = upgrade-required ]; then
+      die "a pasta de dados está num formato antigo; rode: install.sh --update" \
+          "the data folder is in an older format; run: install.sh --update"
+    fi
+    printf '%s\n' "$scaf" >&2
+    exit 2
+  fi
+  created=$(printf '%s' "$scaf" | "$PY" -c 'import json, sys; print("\n".join(json.load(sys.stdin)["created"]))')
   if [ "$fresh" = 1 ] || ! gitd rev-parse --verify -q HEAD >/dev/null; then
     gitd add -A
     gitd commit -q -m "chore: install sec"
@@ -354,24 +390,27 @@ adopt_existing() {
     msg=$(printf '%s' "$out" | json_get message 2>/dev/null || true)
     [ -n "$code" ] || { code=migrate-failed; msg=$out; }
     if [ "$ADOPT" = yes ]; then
-      die "não consegui adotar o pendencias.md ($code: $msg); nada foi alterado" \
-          "could not adopt pendencias.md ($code: $msg); nothing was changed"
+      die "não consegui importar os dados existentes ($code: $msg); nada foi alterado" \
+          "could not import the existing data ($code: $msg); nothing was changed"
     fi
-    say "aviso: pendencias.md não adotado ($code: $msg); nada foi alterado" \
-        "warning: pendencias.md not adopted ($code: $msg); nothing was changed" >&2
+    say "aviso: dados existentes não importados ($code: $msg); nada foi alterado" \
+        "warning: existing data not imported ($code: $msg); nothing was changed" >&2
     return 0
   fi
   changed=$(printf '%s' "$out" | json_get changed)
   [ "$changed" = True ] || return 0
-  printf '%s' "$out" | json_get diff
-  if [ "$ADOPT" = yes ] || { [ -z "$ADOPT" ] && confirm "Adotar o pendencias.md existente (numerar itens)?" "Adopt the existing pendencias.md (number the items)?"; }; then
+  printf '%s\n' "$(printf '%s' "$out" | json_get diff)"
+  say "Serão importados: $(printf '%s' "$out" | json_counts imported)" \
+      "To be imported: $(printf '%s' "$out" | json_counts imported)"
+  if [ "$ADOPT" = yes ] || { [ -z "$ADOPT" ] && confirm "Importar os dados em Markdown existentes para o sec.db (os .md são removidos no commit; o histórico git os guarda)?" "Import the existing Markdown data into sec.db (the .md files are removed in the commit; git history keeps them)?"; }; then
     secd snapshot >/dev/null   # hand edits get their own commit, so undo cannot revert them
     secd migrate ${LEGACY_ARGS[@]+"${LEGACY_ARGS[@]}"} >/dev/null
     secd commit "sec: migração" >/dev/null
     ADOPTED=1
-    say "pendências numeradas e commitadas" "pending items numbered and committed"
+    say "dados importados para o sec.db e commitados" "data imported into sec.db and committed"
+    warn_old_paths
   else
-    say "pendencias.md existente mantido como está" "existing pendencias.md left as it is"
+    say "dados em Markdown existentes mantidos como estão" "existing Markdown data left as it is"
   fi
 }
 
@@ -412,13 +451,13 @@ setup_lock() {
 
 run_selftest() {
   if [ "${PEND_EXISTED:-0}" = 1 ] && [ "${ADOPTED:-0}" = 0 ]; then
-    say "teste ponta a ponta pulado: o pendencias.md existente não foi adotado." \
-        "end-to-end test skipped: the existing pendencias.md was not adopted."
+    say "teste ponta a ponta pulado: os dados em Markdown existentes não foram importados." \
+        "end-to-end test skipped: the existing Markdown data was not imported."
     return 0
   fi
   if ! secd check >/dev/null 2>&1; then
-    say "teste ponta a ponta pulado: pendencias.md ainda não está no formato (adote-o)." \
-        "end-to-end test skipped: pendencias.md is not in the tool's format yet (adopt it)."
+    say "teste ponta a ponta pulado: os dados ainda não estão no formato do sec (importe-os)." \
+        "end-to-end test skipped: the data is not in the tool's format yet (import it)."
     return 0
   fi
   local out
@@ -444,10 +483,22 @@ update_schema() {
   fi
   say "O formato dos dados vai de $from para $to. Diferença:" "The data format goes from $from to $to. Diff:"
   printf '%s\n' "$diff"
+  say "Serão importados: $(printf '%s' "$out" | json_counts summary)" \
+      "To be imported: $(printf '%s' "$out" | json_counts summary)"
   confirm "Aplicar o upgrade?" "Apply the upgrade?" || die "upgrade não aplicado" "upgrade not applied"
   secd upgrade >/dev/null
   say "upgrade aplicado e commitado (sec: upgrade schema); 'desfaz' reverte" \
       "upgrade applied and committed (sec: upgrade schema); 'undo' reverts it"
+  warn_old_paths
+}
+
+update_gitignore() { # sec.db must be ignored before the upgrade commit (git add -A would take it)
+  local changed
+  changed=$(ensure_gitignore)
+  [ "$changed" = 1 ] || return 0
+  gitd add -- .gitignore
+  gitd commit -q -m "chore: update sec install files" -- .gitignore
+  say ".gitignore atualizado (sec.db fica fora do git)" ".gitignore updated (sec.db stays out of git)"
 }
 
 run_update() {
@@ -459,6 +510,7 @@ run_update() {
   setup_venv
   ensure_data_guard
   setup_link
+  update_gitignore
   update_schema
   setup_lock
   write_pointer
@@ -516,6 +568,17 @@ run_check() {
     ok "skill link"
   else
     fail "skill link missing or points elsewhere"
+  fi
+  local dbstatus
+  dbstatus=$(secd db status 2>/dev/null | json_get status || true)
+  case $dbstatus in
+    clean|missing-db|sql-changed) ok "sec.db ($dbstatus)" ;;
+    *) fail "sec.db and sec.sql: ${dbstatus:-unreadable}" ;;
+  esac
+  if [ -d "$DATA/.git" ] && git -C "$DATA" check-ignore -q sec.db; then
+    ok "sec.db is git-ignored"
+  else
+    fail "sec.db is not git-ignored in the data repo"
   fi
   if [ -f "$DATA/sec.toml" ] && secd lock check >/dev/null 2>&1; then ok "lock"; else fail "lock missing or different from the template"; fi
   if [ "$DEMO" = 1 ]; then

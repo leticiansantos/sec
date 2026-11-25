@@ -17,7 +17,7 @@ from typing import Any
 
 from . import EXIT_FINDINGS, Context, SecError, emit
 
-SCHEMA = 1
+SCHEMA = 2
 CONFIG_NAME = "sec.toml"
 POINTER_FILE = Path(".config") / "sec" / "path"
 

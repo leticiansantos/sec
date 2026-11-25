@@ -31,14 +31,33 @@ def rules(findings):
     return sorted({f["rule"] for f in findings})
 
 
+def _personal_toml() -> str:
+    return ('schema = 2\n[user]\nname = "%s"\nslack_user = "%s"\n[slack]\nself_dm_channel = "D0%s"\n'
+            '[[partners]]\nkey = "%s"\ndisplay = "%s"\n' % (
+                PERSON, SLACK_ID, "QRSTU5678", PARTNER.lower(), PARTNER))
+
+
 def personal_data(tmp_path: Path):
-    """A data folder holding values that must never reach the repo."""
+    """A v2 data folder (sec.sql) holding values that must never reach the repo."""
+    from seclib import db
+
     d = tmp_path / "pdata"
+    d.mkdir()
+    (d / "sec.toml").write_text(_personal_toml())
+    db.init(d)
+    with db.write(d) as conn:
+        conn.execute("INSERT INTO clients VALUES('zorp',?,?,?,?)",
+                     (CLIENT, db.canonical_json([ALIAS, "ZI"]), CLIENT, f"Aliases: {ALIAS}, ZI"))
+        conn.execute("INSERT INTO clients VALUES('other',?,'[]',?,?)",
+                     ("Other" + "Corp", "Other" + "Corp", "Aliases: Oc"))
+    return d
+
+
+def personal_md_data(tmp_path: Path):
+    """The same values as Markdown files, no sec.db/sec.sql yet (a folder caught mid-install)."""
+    d = tmp_path / "pdata-md"
     (d / "knowledge" / "clients").mkdir(parents=True)
-    (d / "sec.toml").write_text(
-        'schema = 1\n[user]\nname = "%s"\nslack_user = "%s"\n[slack]\nself_dm_channel = "D0%s"\n'
-        '[[partners]]\nkey = "%s"\ndisplay = "%s"\n' % (
-            PERSON, SLACK_ID, "QRSTU5678", PARTNER.lower(), PARTNER))
+    (d / "sec.toml").write_text(_personal_toml())
     (d / "knowledge" / "accounts.md").write_text(
         "# Accounts\n\n| Account | Slug | Aliases | File |\n|---|---|---|---|\n"
         f"| {CLIENT} | zorp | {ALIAS}, ZI | zorp.md |\n")
@@ -287,7 +306,7 @@ def test_cli_leakcheck_uses_data_folder_at_run_time(make_git_repo, run_sec, tmp_
 def test_cli_broken_data_folder_fails_closed(make_git_repo, run_sec, tmp_path):
     bad = tmp_path / "bad"
     bad.mkdir()
-    (bad / "sec.toml").write_text("schema = 1\n")
+    (bad / "sec.toml").write_text("schema = 2\n")
     repo = make_git_repo()
     r = run_sec("--data", str(bad), "leakcheck", "--repo", str(repo.path))
     assert r.returncode == 2 and "config-invalid" in r.stderr
@@ -341,7 +360,7 @@ def test_pre_commit_uses_personal_values_from_data(hooked, tmp_path, monkeypatch
 def test_pre_commit_fails_closed_on_broken_config(hooked, tmp_path, monkeypatch):
     bad = tmp_path / "bad"
     bad.mkdir()
-    (bad / "sec.toml").write_text("schema = 1\n")
+    (bad / "sec.toml").write_text("schema = 2\n")
     monkeypatch.setenv("SEC_DATA_DIR", str(bad))
     hooked.write("docs/a.md", "fine\n")
     r = commit(hooked)
@@ -561,18 +580,91 @@ def test_staged_type_change_is_scanned(make_git_repo):
 def test_unreadable_personal_source_fails(tmp_path):
     data = personal_data(tmp_path)
     ctx = config.load_context(str(data))
-    acc = data / "knowledge" / "accounts.md"
-    acc.chmod(0)
+    sql = data / "sec.sql"
+    sql.chmod(0)
     try:
-        if os.access(acc, os.R_OK):
+        if os.access(sql, os.R_OK):
             pytest.skip("running as a user that can read anything")
         with pytest.raises(leak.SecError) as e:
             leak.personal_patterns(ctx)
         assert e.value.code == "personal-source-unreadable" and e.value.exit_code == 1
     finally:
-        acc.chmod(0o644)
-    acc.unlink()                       # a missing file is fine
+        sql.chmod(0o644)
+    sql.unlink()                       # no database at all: only the config values remain
     assert leak.personal_patterns(ctx)
+
+
+def test_corrupt_database_fails_closed(tmp_path):
+    data = personal_data(tmp_path)
+    ctx = config.load_context(str(data))
+    (data / "sec.sql").write_text("this is not sql;\n")
+    (data / "sec.db").write_bytes(b"not a database")
+    with pytest.raises(leak.SecError) as e:
+        leak.personal_patterns(ctx)
+    assert e.value.code == "personal-source-unreadable" and e.value.exit_code == 1
+
+
+def test_clients_come_from_the_database(tmp_path):
+    data = personal_data(tmp_path)
+    (data / "sec.db").unlink()                                   # only sec.sql is left
+    ctx = config.load_context(str(data))
+    found = leak.personal_patterns(ctx)
+    assert {CLIENT, ALIAS, "Other" + "Corp"} <= set(found)
+    assert not (data / "sec.db").exists()                        # read mode never writes a file
+
+
+def test_accounts_index_imported_as_a_kb_doc_is_still_protected(tmp_path):
+    from seclib import db
+
+    data = personal_data(tmp_path)
+    acme = "Vesper" + "Logistica"
+    body = ("# Accounts\n\n| Account | Evidence | Pointers |\n|---|---|---|\n"
+            f"| {acme} | notes | see x |\n")
+    with db.write(data) as conn:
+        conn.execute("INSERT INTO kb_docs VALUES('knowledge/accounts.md','Accounts',?)", (body,))
+    found = leak.personal_patterns(config.load_context(str(data)))
+    assert acme in found
+    body2 = body.replace("Pointers", "Aliases").replace("see x", f"{'Vesper'}ia, VL")
+    with db.write(data) as conn:
+        conn.execute("UPDATE kb_docs SET body = ? WHERE path = 'knowledge/accounts.md'", (body2,))
+    found = leak.personal_patterns(config.load_context(str(data)))
+    assert {acme, "Vesper" + "ia"} <= set(found)
+
+
+def test_md_files_still_protect_even_when_a_database_exists(tmp_path):
+    """An un-adopted install: an empty db next to v1 md files must not hide the md client names."""
+    from seclib import db
+
+    d = personal_md_data(tmp_path)
+    db.init(d)                                                   # empty clients table
+    found = set(leak.personal_patterns(config.load_context(str(d))))
+    assert {CLIENT, ALIAS, "Other" + "Corp"} <= found
+
+
+def test_aliases_line_variants_are_read(tmp_path):
+    from seclib import db
+
+    d = personal_data(tmp_path)
+    with db.write(d) as conn:
+        conn.execute("INSERT INTO clients VALUES('zz',?,'[]',?,?)",
+                     ("Zz" + "Corp", "Zz" + "Corp", "  Aliases (pt): Zeta" + "Zeta; Zz2"))
+    assert "Zeta" + "Zeta" in leak.personal_patterns(config.load_context(str(d)))
+
+
+def test_markdown_clients_still_protect_a_folder_without_a_database(tmp_path):
+    ctx = config.load_context(str(personal_md_data(tmp_path)))
+    assert {CLIENT, ALIAS, "Other" + "Corp"} <= set(leak.personal_patterns(ctx))
+
+
+@pytest.mark.parametrize("path,flagged", [
+    ("sec.sql", True), ("sec.db", True), ("docs/sec.sql", True), ("skill/data/sec.db-journal", True),
+    ("tests/fixtures/data/sec.sql", False), ("tests/fixtures/md-v1/x.md", False),
+    ("tests/fixtures/data/sec.db", True), ("tests/other.sqlite", True),
+    ("sec.sql.bak", True), ("docs/SEC.SQL.old", True), ("tests/fixtures/data/sec.sql.bak", True),
+])
+def test_data_files_never_enter_the_repo(path, flagged):
+    found = rules(leak.scan_blob(path, b"-- x\n"))
+    assert bool(set(found) & {"data-file-not-allowed", "path-not-allowed", "binary-not-allowed"}) is flagged, found
 
 
 def test_missing_data_folder_warns_once_and_passes(make_git_repo, run_sec):
