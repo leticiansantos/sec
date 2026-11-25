@@ -368,18 +368,38 @@ def _cmd_edit(args):
     return EXIT_OK
 
 
+def _fold_key(text: str) -> str:
+    from .clients import _fold  # noqa: PLC0415  (clients imports this module)
+    return _fold(text)
+
+
+def _client_keys(conn, name: str):
+    """Folded name, slug and aliases of the client ``name`` resolves to; None when it resolves to none
+    (the literal account match is then used, as before)."""
+    from . import clients  # noqa: PLC0415
+
+    found = clients.find_all(name, clients.load_rows(conn))
+    if len(found) != 1:
+        return None
+    return clients._keys(found[0])
+
+
 def _cmd_list(args):
     ctx, conn = _read(args)
     state = "done" if args.done else "all" if args.all else "open"
     sections = Sections.from_config(ctx.config)
     with conn as c:
         items = fetch_items(c)
+        keys = _client_keys(c, args.client) if args.client else None
     out = []
     for owner in [USER, *(k for k, _ in sections.partners)]:
         if args.owner and args.owner != owner:
             continue
+        chosen = select(items, owner, state, None if keys else args.client)
+        if keys:
+            chosen = [i for i in chosen if _fold_key(i.account) in keys]
         out.append({"owner": owner, "title": sections.title(owner),
-                    "items": [i.to_json() for i in select(items, owner, state, args.client)]})
+                    "items": [i.to_json() for i in chosen]})
     emit({"sections": out})
     return EXIT_OK
 

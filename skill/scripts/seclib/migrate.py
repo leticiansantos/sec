@@ -689,16 +689,55 @@ def _client_files(data_dir, cfg):
     return sorted(p for p in cdir.glob("*.md") if p.is_file() and not p.name.startswith("_"))
 
 
+def index_names(text):
+    """First cell of every table row of an index in any layout (header and separator skipped)."""
+    names, seen_header = [], False
+    for line in split_lines(text):
+        cells = _cells(line)
+        if cells is None:
+            continue
+        if not seen_header:
+            seen_header = True
+            continue
+        if all(set(c) <= set("-: ") for c in cells):
+            continue
+        if cells[0].strip():
+            names.append(cells[0].strip())
+    return names
+
+
+def _name_only_entries(index_text, entries, taken, cbase, report):
+    """A client record (name only, nothing inferred) for each index row that has no client yet.
+
+    A row matches an existing client by slug, name or alias (folded); the slug of a new record is
+    ``clients.slugify(name)``, the same rule as every other client.
+    """
+    from . import clients  # noqa: PLC0415
+
+    known = set()
+    for slug, name, aliases, _rel in entries:
+        known |= {_fold(slug), _fold(name), *(_fold(a) for a in aliases)}
+    for name in index_names(index_text):
+        slug = clients.slugify(name)
+        if not slug or slug in taken or _fold(name) in known or slug in known:
+            continue
+        taken.add(slug)
+        known |= {_fold(name), slug}
+        entries.append((slug, name, [], f"{cbase}/{slug}.md"))
+        report["name_only"].append(slug)
+
+
 def _import_clients(data_dir, cfg, mem, report):
     from . import clients  # noqa: PLC0415
 
     cbase = cfg["paths"]["clients"]
     index_path = data_dir / cfg["paths"]["accounts"]
-    rows, preamble = [], ""
+    rows, preamble, index_text = [], "", None
     if index_path.is_file():
         irel = index_path.relative_to(data_dir).as_posix()
         report["sources"].append(irel)
-        parsed_index = parse_accounts_text(_read_text(index_path, irel))
+        index_text = _read_text(index_path, irel)
+        parsed_index = parse_accounts_text(index_text)
         if parsed_index is None:
             report["accounts_index"] = "kb"  # another layout: the file is kept verbatim as a kb doc
         else:
@@ -728,6 +767,8 @@ def _import_clients(data_dir, cfg, mem, report):
         taken.add(slug)
         entries.append((slug, name, _aliases_from_preamble(parsed["preamble"]), rel))
         report["unindexed"].append(rel)
+    if report.get("accounts_index") == "kb":
+        _name_only_entries(index_text, entries, taken, cbase, report)
     ids = {"people": 0, "stack": 0, "projects": 0, "log": 0}
     bad = []
     for slug, name, aliases, rel in sorted(entries):
@@ -806,7 +847,7 @@ def import_markdown(data_dir, cfg, *, today, pairs=(), legacy_date=None, legacy_
     mem.execute("PRAGMA foreign_keys=ON")
     report = {"items": 0, "clients": 0, "people": 0, "stack": 0, "projects": 0, "log": 0,
               "sections_text": 0, "kb_docs": 0, "state_keys": 0, "notes": [], "converted": 0,
-              "skipped": 0, "headings_rewritten": 0, "unindexed": [], "sources": [], "accounts_index": None}
+              "skipped": 0, "headings_rewritten": 0, "unindexed": [], "name_only": [], "sources": [], "accounts_index": None}
     try:
         _import_pending(data_dir, cfg, mem, report, today, pairs, legacy_date, legacy_origin)
         _import_clients(data_dir, cfg, mem, report)
