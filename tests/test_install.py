@@ -401,7 +401,7 @@ def test_scaffold_creates_the_database_once_and_never_overwrites(tmp_path):
 def test_templates_no_longer_ship_markdown_starters():
     names = {p.name for p in (REPO / "templates").iterdir()}
     assert not names & {"pendencias.md", "accounts.md", "client.md"}
-    assert {"sec.db", "sec.db-journal", "sec.db-wal", "sec.db-shm"} <= set(
+    assert {"sec.db", "sec.db-journal", "sec.db-wal", "sec.db-shm", ".sec.db.*", ".sec.sql.*"} <= set(
         (REPO / "templates" / "gitignore-data").read_text().split())
 
 
