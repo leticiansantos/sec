@@ -32,9 +32,9 @@ Put this repo where you want to keep it. The default layout puts it inside your 
 ```
 my-data/               <- data folder (its own git repo, no remote)
 ├── sec.toml           <- your settings
-├── pendencias.md      <- pending items
-├── knowledge/         <- accounts index and one file per customer
-├── state/             <- pull/import state
+├── sec.db             <- all your data: pending items, customers, knowledge documents, state (SQLite, git-ignored)
+├── sec.sql            <- a text dump of sec.db, rewritten on every change; this is what git tracks
+├── state/tmp/         <- scratch files for one command (git-ignored)
 ├── .claude/           <- the lock and the skill link (git-ignored)
 └── sec/               <- this code repo (git-ignored by the data repo)
 ```
@@ -52,14 +52,14 @@ The script asks a few questions (your name, your Slack user ID, the ID of your s
 2. installs the leak-guard git hooks in this repo, creates `.venv` and runs the tests;
 3. writes `sec.toml` in your data folder and remembers the folder in `~/.config/sec/path`;
 4. turns the data folder into a git repo with no remote and a `pre-push` hook that always refuses;
-5. creates `pendencias.md`, `knowledge/accounts.md` and `state/sec-state.json` if they are missing (it never overwrites a file);
+5. creates an empty `sec.db` and its `sec.sql` if they are missing (it never overwrites existing data);
 6. links the skill into `my-data/.claude/skills/sec`;
 7. writes the lock to `my-data/.claude/settings.local.json`;
 8. runs a synthetic add, list, done and undo cycle on a throw-away branch to prove it all works.
 
 Run it again at any time: the second run changes nothing and only reports.
 
-If your data folder already has a `pendencias.md`, the script offers to number its items (`--adopt` or `--no-adopt` answers for you). If you decline, the file stays exactly as it is.
+If your data folder already has a `pendencias.md` or a `knowledge/` folder, the script offers to import them into `sec.db` (`--adopt` or `--no-adopt` answers for you). The import checks that nothing is lost before it writes, and the Markdown files are removed in the same commit, so `undo` brings them back. If you decline, the files stay exactly as they are and `/sec` does not read them.
 
 Finally, open `claude` **in the data folder** and type `/sec`.
 
@@ -97,11 +97,19 @@ Type `/sec` followed by what you need. The assistant answers in the language set
 | `/sec feito 12` / `/sec reabre 12` | marks item 12 done / open again |
 | `/sec desfaz` | reverts the last change the assistant made |
 | `/sec cliente Acme` | shows what is known about a customer |
+| `/sec kb sources/slack` (or `kb list`, `kb search <text>`) | shows a knowledge document, lists them, or searches them |
 | `/sec importar` | imports a list from your Google Doc, with a preview |
 | `/sec semana` | what you did and what changed this week |
-| `/sec check` / `/sec where` | validates the files / shows the data folder and the lock status |
+| `/sec check` / `/sec where` | validates the data / shows the data folder and the lock status |
 
-You edit the files by hand whenever you like. The assistant commits your hand edits separately before it writes, so its own changes stay easy to see and undo.
+## Where your data lives
+
+Everything `/sec` manages is in one SQLite file, `sec.db`, in your data folder: pending items, customers (people, stack, projects, log, free sections), the accounts index, knowledge documents and the pull/import state. Only `sec.toml` stays a text file. There are no Markdown copies.
+
+- **Git tracks `sec.sql`**, not `sec.db`. After every change the tool rewrites `sec.sql` as a plain-text dump with one row per line, so a diff shows exactly what changed (marking an item done is a one-line diff). `sec.db` is git-ignored and can be rebuilt from `sec.sql` at any time (`sec.py db rebuild`).
+- **Undo** reverts the last `sec:` commit and rebuilds `sec.db` from it.
+- **Hand edits.** Open `sec.db` with any SQLite tool if you want to change something by hand. On the next `/sec` command the tool notices the difference with `sec.sql`, commits it as `chore: manual edits before sec`, and then continues. If you edit `sec.sql` by hand instead, the database is rebuilt from it. If you change both before `/sec` runs, it stops with `db-conflict` and asks you which to keep. The assistant itself never edits either file; it uses `sec.py` commands only.
+- **Other assistants that read your old files.** If another tool or `CLAUDE.md` in your data folder reads `knowledge/*.md` or `pendencias.md`, those files are gone after the import. Point it at the commands instead: `sec.py kb show <path>` for a knowledge document (for example `sec.py kb show sources/slack`), `sec.py client <name> --md` for a customer as one Markdown text, `sec.py list --all` for the pending items. Read access with `sqlite3 sec.db` also works. `install.sh` prints the lines in `CLAUDE.md` that still mention the old paths; it never edits them.
 
 ## How the lock works
 
