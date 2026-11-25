@@ -372,6 +372,22 @@ def test_pre_commit_on_a_schema_1_md_folder_catches_a_planted_client(hooked, md_
     assert commit(hooked).returncode == 0                           # clean commits are not blocked
 
 
+def test_wrong_sec_data_dir_gives_generic_rules_and_one_warning(hooked, tmp_path, monkeypatch):
+    """A set but wrong SEC_DATA_DIR is data-dir-not-found: no fall-through to a valid pointer."""
+    good = personal_data(tmp_path)
+    pointer = Path(os.environ["HOME"]) / ".config" / "sec" / "path"
+    pointer.parent.mkdir(parents=True)
+    pointer.write_text(str(good) + "\n")
+    monkeypatch.setenv("SEC_DATA_DIR", str(tmp_path / "wrong"))
+    hooked.write("docs/a.md", f"met {CLIENT}\n")                 # personal value: not known, so not blocked
+    r = commit(hooked)
+    assert r.returncode == 0
+    assert r.stderr.count("personal") == 1 and "regras pessoais" in r.stderr
+    hooked.write("docs/b.md", f"mail {EMAIL}\n")                 # generic rules still apply
+    r = commit(hooked)
+    assert r.returncode != 0 and "email" in r.stderr
+
+
 def test_pre_commit_fails_closed_on_broken_config(hooked, tmp_path, monkeypatch):
     bad = tmp_path / "bad"
     bad.mkdir()

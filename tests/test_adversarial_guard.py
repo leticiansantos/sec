@@ -38,7 +38,7 @@ def test_baseline_allowed_from_subfolder_with_project_dir(tmp_path):
     data = make_data_dir(tmp_path)
     sub = data / "state"
     cp = guard(slack_call("conversations.history", {"channel": SELF_DM}),
-               {"CLAUDE_PROJECT_DIR": str(data)}, cwd=sub)
+               {"CLAUDE_PROJECT_DIR": str(data), "SEC_DATA_DIR": ""}, cwd=sub)
     assert is_allowed(cp), out(cp)
 
 
