@@ -613,6 +613,44 @@ def test_clients_come_from_the_database(tmp_path):
     assert not (data / "sec.db").exists()                        # read mode never writes a file
 
 
+def test_accounts_index_imported_as_a_kb_doc_is_still_protected(tmp_path):
+    from seclib import db
+
+    data = personal_data(tmp_path)
+    acme = "Vesper" + "Logistica"
+    body = ("# Accounts\n\n| Account | Evidence | Pointers |\n|---|---|---|\n"
+            f"| {acme} | notes | see x |\n")
+    with db.write(data) as conn:
+        conn.execute("INSERT INTO kb_docs VALUES('knowledge/accounts.md','Accounts',?)", (body,))
+    found = leak.personal_patterns(config.load_context(str(data)))
+    assert acme in found
+    body2 = body.replace("Pointers", "Aliases").replace("see x", f"{'Vesper'}ia, VL")
+    with db.write(data) as conn:
+        conn.execute("UPDATE kb_docs SET body = ? WHERE path = 'knowledge/accounts.md'", (body2,))
+    found = leak.personal_patterns(config.load_context(str(data)))
+    assert {acme, "Vesper" + "ia"} <= set(found)
+
+
+def test_md_files_still_protect_even_when_a_database_exists(tmp_path):
+    """An un-adopted install: an empty db next to v1 md files must not hide the md client names."""
+    from seclib import db
+
+    d = personal_md_data(tmp_path)
+    db.init(d)                                                   # empty clients table
+    found = set(leak.personal_patterns(config.load_context(str(d))))
+    assert {CLIENT, ALIAS, "Other" + "Corp"} <= found
+
+
+def test_aliases_line_variants_are_read(tmp_path):
+    from seclib import db
+
+    d = personal_data(tmp_path)
+    with db.write(d) as conn:
+        conn.execute("INSERT INTO clients VALUES('zz',?,'[]',?,?)",
+                     ("Zz" + "Corp", "Zz" + "Corp", "  Aliases (pt): Zeta" + "Zeta; Zz2"))
+    assert "Zeta" + "Zeta" in leak.personal_patterns(config.load_context(str(d)))
+
+
 def test_markdown_clients_still_protect_a_folder_without_a_database(tmp_path):
     ctx = config.load_context(str(personal_md_data(tmp_path)))
     assert {CLIENT, ALIAS, "Other" + "Corp"} <= set(leak.personal_patterns(ctx))
@@ -622,6 +660,7 @@ def test_markdown_clients_still_protect_a_folder_without_a_database(tmp_path):
     ("sec.sql", True), ("sec.db", True), ("docs/sec.sql", True), ("skill/data/sec.db-journal", True),
     ("tests/fixtures/data/sec.sql", False), ("tests/fixtures/md-v1/x.md", False),
     ("tests/fixtures/data/sec.db", True), ("tests/other.sqlite", True),
+    ("sec.sql.bak", True), ("docs/SEC.SQL.old", True), ("tests/fixtures/data/sec.sql.bak", True),
 ])
 def test_data_files_never_enter_the_repo(path, flagged):
     found = rules(leak.scan_blob(path, b"-- x\n"))

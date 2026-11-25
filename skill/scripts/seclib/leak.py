@@ -9,7 +9,7 @@ Keeps personal data out of the code repository. Rules:
    Google Doc IDs.
 4. The person's own values, built at run time from the resolved data
    folder and never stored: name, Slack IDs, doc id, partners, clients
-   (read from ``sec.db``/``sec.sql``; md files only for an un-migrated folder).
+   (read from ``sec.db``/``sec.sql`` and from any v1 md file still on disk).
 5. ``sec.db``, ``sec.sql`` and journals never enter the repo, except a
    synthetic ``tests/fixtures/**/sec.sql``.
 
@@ -121,12 +121,15 @@ def _accounts_names(text: str) -> list[str]:
     return out
 
 
+_ALIASES_LINE = re.compile(r"^\s*aliases[^:]*:", re.I)   # same rule as migrate's preamble reader
+
+
 def _client_file_names(text: str) -> list[str]:
     out: list[str] = []
     for line in text.splitlines():
         if line.startswith("# "):
             out.append(line[2:].strip())
-        elif line.lower().startswith("aliases:"):
+        elif _ALIASES_LINE.match(line):
             out.extend(_split_list(line.split(":", 1)[1]))
     return out
 
@@ -159,12 +162,15 @@ def _db_client_names(data_dir: Path) -> list[str] | None:
         conn = db.connect(data_dir)
         try:
             rows = conn.execute("SELECT name, title, aliases, preamble FROM clients").fetchall()
+            bodies = [b for (b,) in conn.execute("SELECT body FROM kb_docs WHERE path = 'knowledge/accounts.md'")]
         finally:
             conn.close()
         out: list[str] = []
         for name, title, aliases, preamble in rows:
             out += [name, title or "", *json.loads(aliases)]
             out += _client_file_names(preamble or "")
+        for body in bodies:  # a real accounts index is imported verbatim as a kb doc: same rule as v1
+            out += _accounts_names(body)
         return out
     except (SecError, sqlite3.Error, ValueError, TypeError, OSError) as exc:
         raise SecError("personal-source-unreadable",
@@ -190,19 +196,20 @@ def personal_patterns(ctx) -> list[str]:
             cfg["pending_doc"]["google_doc_id"]]
     for p in cfg["partners"]:
         raw += [p["key"], p["display"], *(t for t in p["display"].split() if len(t) >= 4)]
+    # Protect from every source that holds client names: the db AND any v1 md file still on disk
+    # (an install that was not adopted, a failed migrate, a folder caught mid-install).
     db_names = _db_client_names(ctx.data_dir)
     if db_names is not None:
         raw += db_names
-    else:  # un-migrated folder: the v1 md files still protect it
-        text = _read_optional(ctx.path("accounts"))
-        if text is not None:
-            raw += _accounts_names(text)
-        clients = ctx.path("clients")
-        if clients.is_dir():
-            for f in sorted(clients.glob("*.md")):
-                text = _read_optional(f)
-                if text is not None:
-                    raw += _client_file_names(text)
+    text = _read_optional(ctx.path("accounts"))
+    if text is not None:
+        raw += _accounts_names(text)
+    clients = ctx.path("clients")
+    if clients.is_dir():
+        for f in sorted(clients.glob("*.md")):
+            text = _read_optional(f)
+            if text is not None:
+                raw += _client_file_names(text)
     seen: dict[str, str] = {}
     for value in raw:
         value = value.strip()
@@ -291,7 +298,7 @@ def scan_text(path: str, text: str, personal: list[str] | None = None,
 def _is_data_file(path: str) -> bool:
     """sec.db, sec.sql and their journals are the person's data; only synthetic fixtures may hold one."""
     name = PurePosixPath(path).name.lower()
-    if not (name == "sec.sql" or name.startswith("sec.db")):
+    if not (name.startswith("sec.sql") or name.startswith("sec.db")):    # also sec.sql.bak, sec.db-wal...
         return False
     return not (name == "sec.sql" and path.startswith("tests/fixtures/"))
 
