@@ -357,6 +357,21 @@ def test_pre_commit_uses_personal_values_from_data(hooked, tmp_path, monkeypatch
     assert r.returncode != 0 and "personal-value" in r.stderr and CLIENT not in r.stderr
 
 
+def test_pre_commit_on_a_schema_1_md_folder_catches_a_planted_client(hooked, md_data_dir, monkeypatch):
+    """The shared hook runs this code against a real folder that is still schema 1 (not yet upgraded)."""
+    planted = "Quark" + "Dynamics"
+    (md_data_dir / "knowledge" / "clients" / "quark.md").write_text(f"# {planted}\n\nAliases: Qd\n")
+    toml = (md_data_dir / "sec.toml").read_text()
+    assert "schema = 1" in toml
+    monkeypatch.setenv("SEC_DATA_DIR", str(md_data_dir))
+    hooked.write("docs/a.md", f"call with {planted}\n")
+    r = commit(hooked)
+    assert r.returncode != 0 and "personal-value" in r.stderr and planted not in r.stderr
+    assert "schema mismatch" in r.stderr and "upgrade-required" not in r.stderr
+    hooked.write("docs/a.md", "fine\n")
+    assert commit(hooked).returncode == 0                           # clean commits are not blocked
+
+
 def test_pre_commit_fails_closed_on_broken_config(hooked, tmp_path, monkeypatch):
     bad = tmp_path / "bad"
     bad.mkdir()
@@ -629,6 +644,57 @@ def test_accounts_index_imported_as_a_kb_doc_is_still_protected(tmp_path):
         conn.execute("UPDATE kb_docs SET body = ? WHERE path = 'knowledge/accounts.md'", (body2,))
     found = leak.personal_patterns(config.load_context(str(data)))
     assert {acme, "Vesper" + "ia"} <= set(found)
+
+
+# --- schema skew: the guard keeps protecting instead of blocking every commit ----------------
+
+@pytest.fixture(autouse=True)
+def _fresh_skew_warning(monkeypatch):
+    monkeypatch.setattr(leak, "_skew_warned", False)     # the warning is once per process
+
+
+def _skewed(tmp_path, schema: int):
+    d = personal_data(tmp_path)
+    (d / "sec.toml").write_text((d / "sec.toml").read_text().replace("schema = 2", f"schema = {schema}"))
+    return d
+
+
+@pytest.mark.parametrize("schema", [1, 3])
+def test_skewed_config_still_gives_personal_patterns_and_one_warning(tmp_path, capsys, schema):
+    d = _skewed(tmp_path, schema)
+    with pytest.raises(leak.SecError):
+        config.load_context(str(d))                               # every other command keeps the gate
+    found = set(leak.load_personal(str(d)))
+    assert {PERSON, CLIENT, ALIAS} <= found
+    assert capsys.readouterr().err.count("schema mismatch") == 1
+
+
+def test_leak_is_still_caught_under_skew(tmp_path, make_git_repo, run_sec):
+    d = _skewed(tmp_path, 1)
+    repo = make_git_repo()
+    repo.write("docs/a.md", f"notes about {CLIENT}\n")
+    r = run_sec("--data", str(d), "leakcheck", "--repo", str(repo.path))
+    assert r.returncode == 1 and "personal-value" in r.stdout and CLIENT not in r.stdout + r.stderr
+    assert "schema mismatch" in r.stderr
+
+
+def test_database_newer_than_the_tool_is_read_directly(tmp_path, capsys):
+    d = personal_data(tmp_path)
+    sql = (d / "sec.sql").read_text().replace("PRAGMA user_version=2;", "PRAGMA user_version=9;")
+    (d / "sec.sql").write_text(sql)
+    (d / "sec.db").unlink()
+    found = set(leak.load_personal(str(d)))
+    assert {CLIENT, ALIAS} <= found and not (d / "sec.db").exists()
+    assert "schema mismatch" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad", ["this is = not [toml", "schema = 1\n", 'schema = 1\n[user]\nname = "x"\nbogus = 1\n'])
+def test_skew_does_not_excuse_a_broken_config(tmp_path, make_git_repo, run_sec, bad):
+    d = tmp_path / "bad"
+    d.mkdir()
+    (d / "sec.toml").write_text(bad)
+    r = run_sec("--data", str(d), "leakcheck", "--repo", str(make_git_repo().path))
+    assert r.returncode == 2 and "config-invalid" in r.stderr
 
 
 def test_md_files_still_protect_even_when_a_database_exists(tmp_path):
