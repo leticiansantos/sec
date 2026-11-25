@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from . import EXIT_OK, SecError, emit, load_context
+from . import EXIT_OK, SecError, db, emit, load_context
 from . import state as state_mod
 
 MARKER = "[MCP_PRIVACY_SUMMARIZED]"
@@ -98,7 +98,7 @@ def _cmd_filter(args) -> int:
         raise SecError("slack-history-invalid", "history file is not valid JSON") from exc
     if not isinstance(raw, dict):
         raise SecError("slack-history-invalid", "history JSON must be an object")
-    st = state_mod.load_state(sdir, ctx.config)
+    st = state_mod.load_state(db.connect(ctx.data_dir), ctx.config)
     seen = set(st["slack"].get("imported_ts", [])) | set(st["slack"].get("skipped_ts", []))
     kept, summary = filter_history(raw, ctx.config, seen)
     _write_atomic(path, {"ok": True, "messages": kept})

@@ -88,3 +88,25 @@ def test_private_modules_are_skipped(tmp_path, monkeypatch):
     monkeypatch.setattr(seclib, "__path__", [*seclib.__path__, str(priv)])
     sec = _main()
     sec.build_parser()
+
+
+def test_real_modules_register_without_duplicate_names():
+    """Every seclib module loads and no command name is claimed twice (v2: db, kb, clients, ...)."""
+    sec = _main()
+    _, owners = sec.build_parser()
+    assert owners["kb"] == "kb"
+    assert owners["client"] == "clients"
+    for name, module in (("db", "db"), ("client-new", "clients"), ("client-section", "clients"),
+                         ("state", "state"), ("list", "pending")):
+        if name in owners:
+            assert owners[name] == module, f"{name} owned by {owners[name]}"
+
+
+def test_kb_subcommands_are_wired(capsys):
+    sec = _main()
+    with pytest.raises(SystemExit) as exit_info:
+        sec.main(["kb", "--help"])
+    assert exit_info.value.code == 0
+    out = capsys.readouterr().out
+    for word in ("list", "show", "search", "put"):
+        assert word in out

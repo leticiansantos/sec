@@ -89,12 +89,14 @@ def chain(stage: str, args: list[str], stdin_data: str, top: Path) -> int:
 def _load():
     """(personal patterns, language). No data folder means generic rules only."""
     try:
-        ctx = config.load_context(None)
+        ctx, skew = config.load_context_lenient(None)
     except SecError as err:
         if err.code == "data-dir-not-found":
             print(leak.NO_DATA_WARNING, file=sys.stderr)
             return [], "pt-BR"
         raise
+    if skew:
+        leak.warn_skew()
     return leak.personal_patterns(ctx), ctx.config["user"]["language"]
 
 

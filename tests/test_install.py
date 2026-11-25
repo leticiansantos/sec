@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -65,6 +66,18 @@ def git(path: Path, *args: str) -> str:
                           check=True).stdout.strip()
 
 
+def sec_json(code: Path, data: Path, *args: str) -> dict:
+    r = subprocess.run([sys.executable, str(code / "skill" / "scripts" / "sec.py"), "--data", str(data), *args],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    return json.loads(r.stdout)
+
+
+def all_items(code: Path, data: Path) -> list[dict]:
+    listed = sec_json(code, data, "list", "--all")
+    return [i for s in listed["sections"] for i in s["items"]]
+
+
 def real_install(layout, *extra):
     data, code = layout
     r = install(code, "--skip-tests", "--yes", *PERSON, *extra)
@@ -80,16 +93,21 @@ def test_install_sets_everything_up(layout):
     assert "Open 'claude'" in r.stdout
     toml = (data / "sec.toml").read_text()
     assert 'name = "Ana Exemplo"' in toml and 'key = "parceiro"' in toml
-    pend = (data / "pendencias.md").read_text()
-    assert "## Mine (Ana Exemplo)" in pend and "## From Fulano (track only)" in pend
-    assert (data / "knowledge" / "accounts.md").is_file()
-    assert json.loads((data / "state" / "sec-state.json").read_text())["installed_at"]
+    assert (data / "sec.db").is_file() and (data / "sec.sql").is_file()
+    assert not (data / "pendencias.md").exists() and not (data / "knowledge").exists()
+    tracked = git(data, "ls-files").splitlines()
+    assert "sec.sql" in tracked and "sec.db" not in tracked
+    assert subprocess.run(["git", "-C", str(data), "check-ignore", "-q", "sec.db"]).returncode == 0
+    assert sec_json(code, data, "state", "get")["installed_at"]
+    assert sec_json(code, data, "counts")["open"] == 0
     link = data / ".claude" / "skills" / "sec"
     assert link.is_symlink() and os.readlink(link) == "../../sec/skill"   # relative: repo inside data
     assert (link / "scripts" / "sec.py").is_file()
     lock = json.loads((data / ".claude" / "settings.local.json").read_text())
     assert any("slack_guard.py" in json.dumps(e) for e in lock["hooks"]["PreToolUse"])
     assert f"Edit(/{data.resolve()}/sec.toml)" in lock["permissions"]["deny"]
+    for name in ("sec.sql", "sec.db"):
+        assert f"Edit(/{data.resolve()}/{name})" in lock["permissions"]["deny"]
     assert Path(os.environ["HOME"], ".config", "sec", "path").read_text().strip() == str(data.resolve())
     gi = (data / ".gitignore").read_text().splitlines()
     assert "sec/" in gi and ".claude/settings.local.json" in gi
@@ -124,7 +142,7 @@ def test_check_passes_after_install_and_writes_nothing(layout):
     before = snapshot(data)
     r = install(code, "--check")
     assert r.returncode == 0, r.stdout
-    assert r.stdout.count("ok ") >= 7 and "FAIL" not in r.stdout
+    assert r.stdout.count("ok ") >= 9 and "FAIL" not in r.stdout
     assert snapshot(data) == before
 
 
@@ -168,6 +186,9 @@ def test_demo_refuses_a_non_empty_folder(tmp_path):
     (lambda d, c: (c / "hooks" / "pre-commit").chmod(0o644), "hook pre-commit"),
     (lambda d, c: (d / ".git" / "hooks" / "pre-push").unlink(), "data repo pre-push"),
     (lambda d, c: (d / "sec.toml").write_text("schema = 1\n"), "config"),
+    (lambda d, c: (d / ".gitignore").write_text("sec/\n"), "sec.db is not git-ignored"),
+    (lambda d, c: sqlite3.connect(d / "sec.db").executescript(
+        "INSERT INTO clients(slug, name, aliases) VALUES ('globex', 'Globex', '[]');"), "sec.db and sec.sql"),
     (lambda d, c: git(d, "remote", "add", "origin", "https://example.invalid/x.git"), "remote"),
     (lambda d, c: Path(os.environ["HOME"], ".config", "sec", "path").write_text("/elsewhere\n"), "pointer"),
 ])
@@ -287,10 +308,11 @@ def test_adopts_a_numbered_legacy_file_when_asked(layout):
     r = install(code, "--skip-tests", "--yes", "--adopt", "--name", "Ana Exemplo",
                 "--slack-user", "UEXAMPLE01", "--dm-channel", "DEXAMPLE01", "--language", "pt-BR")
     assert r.returncode == 0, r.stdout + r.stderr
-    text = (data / "pendencias.md").read_text()
-    assert "- [ ] #1 " in text and "| Acme | Send the demo |" in text
-    assert git(data, "log", "--format=%s").splitlines()[0] == "sec: migração" or \
-        "sec: migração" in git(data, "log", "--format=%s")
+    assert not (data / "pendencias.md").exists()                    # imported, then removed
+    items = all_items(code, data)
+    assert [(i["id"], i["account"], i["what"]) for i in items] == [(1, "Acme", "Send the demo")]
+    assert git(data, "log", "--format=%s").splitlines()[0] == "sec: migração"
+    assert "Send the demo" in git(data, "show", "HEAD~1:pendencias.md")   # the md stays in git history
     assert git(data, "status", "--porcelain") == ""
 
 
@@ -303,9 +325,9 @@ def test_adopt_passes_legacy_date_and_origin_to_migrate(layout):
     r = install(code, "--skip-tests", "--yes", "--adopt", "--legacy-date", "2026-11-03",
                 "--legacy-origin", "D", *PERSON)
     assert r.returncode == 0, r.stdout + r.stderr
-    text = (data / "pendencias.md").read_text()
-    assert "2026-11-03 (D) | Acme | Send the demo" in text
-    assert "(D) |" in text.split("Concluídas")[1]
+    items = {i["what"]: i for i in all_items(code, data)}
+    assert items["Send the demo"]["date"] == "2026-11-03" and items["Send the demo"]["origin"] == "D"
+    assert items["Book the discovery call"]["origin"] == "D" and items["Book the discovery call"]["done"]
 
 
 def test_legacy_flag_needs_a_value(layout):
@@ -359,8 +381,8 @@ def test_shell_syntax():
 
 # ------------------------------------------------------------ scaffold unit
 
-def test_scaffold_titles_follow_config_and_never_overwrite(tmp_path):
-    from seclib import config, install, pending
+def test_scaffold_creates_the_database_once_and_never_overwrites(tmp_path):
+    from seclib import config, install
 
     d = tmp_path / "d"
     d.mkdir()
@@ -368,13 +390,25 @@ def test_scaffold_titles_follow_config_and_never_overwrite(tmp_path):
                            "timezone": "America/Sao_Paulo", "language": "pt-BR", "prefix": "sec",
                            "doc_id": "", "partners": []})
     cfg = config.load_config(d)
-    assert install.scaffold(d, cfg) == ["pendencias.md", "knowledge/accounts.md", "state/sec-state.json"]
-    text = (d / "pendencias.md").read_text()
-    assert "## Minhas (Ana Exemplo)" in text and "## Concluídas" in text and "Do <" not in text
-    assert pending.parse(text, cfg).check() == []
-    (d / "pendencias.md").write_text("mine\n")
+    assert install.scaffold(d, cfg) == ["sec.sql"]
+    assert (d / "sec.db").is_file() and "installed_at" in (d / "sec.sql").read_text()
+    before = (d / "sec.sql").read_bytes()
     assert install.scaffold(d, cfg) == []
-    assert (d / "pendencias.md").read_text() == "mine\n"
+    assert (d / "sec.sql").read_bytes() == before
+    assert not (d / "pendencias.md").exists() and not (d / "knowledge").exists()
+
+
+def test_templates_no_longer_ship_markdown_starters():
+    names = {p.name for p in (REPO / "templates").iterdir()}
+    assert not names & {"pendencias.md", "accounts.md", "client.md"}
+    assert {"sec.db", "sec.db-journal", "sec.db-wal", "sec.db-shm", ".sec.db.*", ".sec.sql.*"} <= set(
+        (REPO / "templates" / "gitignore-data").read_text().split())
+
+
+def test_schema_constants_agree():
+    from seclib import config, db, upgrade
+
+    assert config.SCHEMA == upgrade.TOOL_SCHEMA == db.DB_SCHEMA == 2
 
 
 # ------------------------------------------------------------------- --update
@@ -443,7 +477,7 @@ def test_update_refuses_a_real_directory_in_place_of_the_link(layout):
 def test_update_stops_on_a_schema_it_cannot_handle(layout, schema):
     data, code = layout
     real_install(layout)
-    toml = (data / "sec.toml").read_text().replace("schema = 1", f"schema = {schema}")
+    toml = (data / "sec.toml").read_text().replace("schema = 2", f"schema = {schema}")
     (data / "sec.toml").write_text(toml)
     git(data, "commit", "-qam", "edit schema")
     before = data_files(data)
@@ -458,6 +492,119 @@ def test_update_without_an_install_and_bad_combinations(layout):
     assert install(code, "--update", "--check").returncode == 2
     assert install(code, "--update", "--demo").returncode == 2
     assert not (data / "sec.toml").exists()
+
+
+# ---------------------------------------------------- md data (schema 1) to sqlite
+
+CLIENT_MD = """# Acme
+
+Aliases: Acme Corp
+
+## People
+
+| Name | Role | Area | Notes |
+|---|---|---|---|
+| Fulano | CTO | Data | |
+
+## Stack
+
+- Spark
+
+## Projects
+
+## Log
+
+- 2026-11-10: first call _(fonte: chat)_
+"""
+
+
+def make_v1_folder(data: Path, code: Path) -> None:
+    """Turn an installed folder into a schema-1 one: md files, no sec.db/sec.sql."""
+    git(data, "rm", "-q", "--cached", "sec.sql")
+    (data / "sec.sql").unlink()
+    (data / "sec.db").unlink()
+    (data / "sec.toml").write_text((data / "sec.toml").read_text().replace("schema = 2", "schema = 1"))
+    (data / "pendencias.md").write_text(
+        "# Pendências\n\n## Mine (Ana Exemplo)\n\n### Acme\n\n"
+        "- [ ] #1 2026-11-10 (A) | Acme | Send the demo | —\n\n## Done\n")
+    (data / "knowledge" / "clients").mkdir(parents=True)
+    (data / "knowledge" / "accounts.md").write_text(
+        "# Accounts\n\n| Account | Slug | Aliases | File |\n|---|---|---|---|\n"
+        "| Acme | acme | Acme Corp | knowledge/clients/acme.md |\n")
+    (data / "knowledge" / "clients" / "acme.md").write_text(CLIENT_MD)
+    (data / "knowledge" / "people.md").write_text("# People\n\nAna works with Fulano.\n")
+    (data / "CLAUDE.md").write_text("Read pendencias.md and knowledge/people.md first.\n")
+    git(data, "add", "-A")
+    git(data, "commit", "-qm", "v1 data")
+
+
+def test_update_moves_md_data_to_sqlite_and_warns_about_old_paths(layout):
+    data, code = layout
+    real_install(layout)
+    make_v1_folder(data, code)
+    claude_md = (data / "CLAUDE.md").read_text()
+    r = install(code, "--update", "--yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert 'schema = 2' in (data / "sec.toml").read_text()
+    assert not (data / "pendencias.md").exists() and not (data / "knowledge").exists()
+    assert [i["what"] for i in all_items(code, data)] == ["Send the demo"]
+    assert sec_json(code, data, "client", "Acme")["client"]["slug"] == "acme"
+    assert sec_json(code, data, "kb", "show", "people")["doc"]["body"].startswith("# People")
+    assert "pendencias.md" in r.stderr and "CLAUDE.md" in r.stderr           # warned, read-only
+    assert (data / "CLAUDE.md").read_text() == claude_md
+    assert git(data, "status", "--porcelain") == ""
+    assert install(code, "--check").returncode == 0
+    again = install(code, "--update", "--yes")
+    assert again.returncode == 0 and "already at version" in again.stdout and git(data, "status", "--porcelain") == ""
+
+
+def test_update_ignores_sec_db_in_an_old_gitignore(layout):
+    data, code = layout
+    real_install(layout)
+    make_v1_folder(data, code)
+    gi = data / ".gitignore"
+    gi.write_text("\n".join(x for x in gi.read_text().splitlines() if "sec.db" not in x and "sec.sql" not in x) + "\n")
+    git(data, "commit", "-qam", "v1 gitignore")
+    r = install(code, "--update", "--yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    tracked = git(data, "ls-files").splitlines()
+    assert "sec.sql" in tracked and not [n for n in tracked if n.startswith("sec.db")]
+    assert subprocess.run(["git", "-C", str(data), "check-ignore", "-q", "sec.db"]).returncode == 0
+    assert git(data, "status", "--porcelain") == ""
+    assert install(code, "--check").returncode == 0
+
+
+def test_plain_install_on_a_schema_1_folder_points_to_update(layout):
+    data, code = layout
+    real_install(layout)
+    make_v1_folder(data, code)
+    r = install(code, "--skip-tests", "--yes", *PERSON)
+    assert r.returncode == 2 and "--update" in r.stderr and "Traceback" not in r.stderr, r.stderr
+
+
+def test_update_dry_preview_shows_counts_and_can_be_declined(layout):
+    data, code = layout
+    real_install(layout)
+    make_v1_folder(data, code)
+    before = snapshot(data)
+    r = install(code, "--update")                                   # no --yes, no terminal: declined
+    assert r.returncode == 2 and "items=" in r.stdout and snapshot(data) == before
+
+
+def test_adopt_imports_clients_and_knowledge_too(layout):
+    data, code = layout
+    data.mkdir(exist_ok=True)
+    (data / "knowledge" / "clients").mkdir(parents=True)
+    (data / "knowledge" / "accounts.md").write_text(
+        "# Accounts\n\n| Account | Slug | Aliases | File |\n|---|---|---|---|\n"
+        "| Acme | acme | Acme Corp | knowledge/clients/acme.md |\n")
+    (data / "knowledge" / "clients" / "acme.md").write_text(CLIENT_MD)
+    r = install(code, "--skip-tests", "--yes", "--adopt", *PERSON)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "To be imported" in r.stdout
+    assert not (data / "knowledge" / "clients" / "acme.md").exists()
+    assert sec_json(code, data, "client", "Acme")["people"]["rows"][0]["cells"][0] == "Fulano"
+    assert git(data, "status", "--porcelain") == ""
 
 
 # ------------------------------------------------------- review fixes (T10)
@@ -476,8 +623,10 @@ def test_adopt_commits_hand_edits_separately(layout):
     assert r.returncode == 0, r.stdout + r.stderr
     subjects = git(data, "log", "--format=%s").splitlines()
     assert "sec: migração" in subjects and "chore: manual edits before sec" in subjects
-    assert "knowledge/hand.md" not in git(data, "show", "--name-only", "--format=", "HEAD")
-    assert "hand.md" in git(data, "show", "--name-only", "--format=", "HEAD~1")
+    assert "knowledge/hand.md" in git(data, "show", "--name-only", "--format=", "HEAD~1")   # its own commit
+    assert "knowledge/hand.md" in git(data, "show", "--name-only", "--format=", "HEAD")      # then imported, removed
+    assert not (data / "knowledge" / "hand.md").exists()
+    assert sec_json(code, data, "kb", "show", "hand")["doc"]["body"] == "edited by hand\n"
 
 
 def test_existing_gitignore_without_trailing_newline(layout):
