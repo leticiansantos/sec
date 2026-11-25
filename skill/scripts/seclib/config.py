@@ -270,7 +270,7 @@ def _check_schema(raw: dict[str, Any]) -> None:
                            found=found, supported=SCHEMA)
 
 
-def _read(data_dir: Path) -> tuple[dict[str, Any], list[str]]:
+def _read(data_dir: Path, *, schema_gate: bool = True) -> tuple[dict[str, Any], list[str]]:
     path = data_dir / CONFIG_NAME
     try:
         with path.open("rb") as fh:
@@ -281,9 +281,13 @@ def _read(data_dir: Path) -> tuple[dict[str, Any], list[str]]:
         return {}, [f"{CONFIG_NAME}: invalid TOML ({exc})"]
     except OSError:
         return {}, [f"{CONFIG_NAME}: cannot be read"]
-    _check_schema(raw)
+    if schema_gate:
+        _check_schema(raw)
     cfg = apply_defaults(raw)
-    return cfg, validate(cfg)
+    problems = validate(cfg)
+    if not schema_gate:  # a version skew is reported by the caller, not as a config problem
+        problems = [p for p in problems if not p.startswith("schema: must be")]
+    return cfg, problems
 
 
 def load_config(data_dir: Path) -> dict[str, Any]:
@@ -297,6 +301,25 @@ def load_config(data_dir: Path) -> dict[str, Any]:
 def load_context(override: str | None = None) -> Context:
     data_dir, source = resolve_data_dir(override)
     return Context(data_dir=data_dir, config=load_config(data_dir), source=source)
+
+
+def load_context_lenient(override: str | None = None) -> tuple[Context, str | None]:
+    """Like ``load_context`` but tolerant of a schema skew, for the leak guard only.
+
+    The guard must keep protecting personal values when the hook's code and the data folder are
+    on different schema versions; blocking every commit would be worse. Everything else is
+    still validated (invalid TOML, missing keys, unknown keys fail closed). Returns
+    ``(context, skew)`` with ``skew`` = ``"older"`` | ``"newer"`` | ``None`` (data vs this tool).
+    """
+    data_dir, source = resolve_data_dir(override)
+    cfg, problems = _read(data_dir, schema_gate=False)
+    if problems:
+        raise SecError("config-invalid", f"{CONFIG_NAME} has problems", problems=problems)
+    found = cfg.get("schema")
+    skew = None
+    if isinstance(found, int) and not isinstance(found, bool) and found != SCHEMA:
+        skew = "older" if found < SCHEMA else "newer"
+    return Context(data_dir=data_dir, config=cfg, source=source), skew
 
 
 # --------------------------------------------------------------------- CLI
