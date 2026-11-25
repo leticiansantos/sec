@@ -90,6 +90,8 @@ class Item:
     subsection: str | None = None
     struck: bool = False
     archived: bool = False    # was under "## Concluídas" in the v1 file
+    line: int = -1            # 0-based line in the v1 md file (migration only, never stored)
+    raw: str | None = None    # original md text of the line (migration only)
 
     def format(self) -> str:
         acct = f"{self.account} › {self.project}" if self.project else self.account
