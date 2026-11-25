@@ -25,7 +25,7 @@ All mechanical work is done by `python3 ${CLAUDE_SKILL_DIR}/scripts/sec.py` (cal
 9. **Unexpected data.** If `check` reports problems or a record looks wrong, tell the person and ask. Do not rewrite a whole client or document to fix one field.
 10. **Privacy summarization.** When a tool returns `[MCP_PRIVACY_SUMMARIZED]`, narrow the query (a nearer `oldest`, a smaller `limit`, one doc tab or a paragraph range) and retry. If it still comes back summarized, stop and say so. Never read caches or old tool-result files to get around it.
 11. **Write flow.** Every command that writes does `sec.py snapshot` first (it commits the person's hand edits as `chore: manual edits before sec`), then the write (`add`, `done`, `reopen`, `edit`, `client-*`, `kb put`, `state set-*`), then `sec.py commit "sec: <summary>"`. `commit` never snapshots by itself, so never skip the first step. Read-only commands skip all three.
-12. **Errors.** `sec.py` prints `{"error": code, "message": ...}` on stderr. Branch on `code`; tell the person in `user.language` what to fix. `upgrade-required`: the data format is older than the tool; tell the person to run `install.sh --update` and write nothing. `tool-too-old`: the data is newer than the code; tell them to update the code repo (`git pull`) and write nothing. `snapshot-required`: something changed `sec.db` or `sec.sql` outside `sec.py`; run `sec.py snapshot`, then repeat the step. `db-conflict`: both `sec.db` and `sec.sql` were edited by hand; tell the person, change nothing, and let them choose which one to keep (`sec.py db rebuild --force` rebuilds `sec.db` from `sec.sql`, so run it only after they say so). `db-missing`: the data folder has no database; tell them to run `install.sh`. A command that fails writes nothing, so it is safe to report and stop.
+12. **Errors.** `sec.py` prints `{"error": code, "message": ...}` on stderr. Branch on `code`; tell the person in `user.language` what to fix. `upgrade-required`: the data format is older than the tool; tell the person to run `install.sh --update` and write nothing. `tool-too-old`: the data is newer than the code; tell them to update the code repo (`git pull`) and write nothing. `snapshot-required`: something changed `sec.db` or `sec.sql` outside `sec.py`; run `sec.py snapshot`, then repeat the step. `db-conflict`: both `sec.db` and `sec.sql` were edited by hand; tell the person, change nothing, and let them choose which one to keep (`sec.py db rebuild --force` rebuilds `sec.db` from `sec.sql`, so run it only after they say so). `db-missing`: the data folder has no database; tell them to run `install.sh`. `db-busy`: another process holds the database; wait a moment and retry once, then tell the person. `db-unreadable`: the database file cannot be read; stop and tell them, never delete or rebuild it yourself. `migrate-ignored-source`: an old Markdown file the import would delete is git-ignored; tell them to move it out of the ignore list first, write nothing. A command that fails writes nothing, so it is safe to report and stop.
 
 ## Start of every command
 
@@ -79,7 +79,7 @@ All mechanical work is done by `python3 ${CLAUDE_SKILL_DIR}/scripts/sec.py` (cal
    - stack or project: `client-add <client> --kind stack|projects --text T`;
    - anything else with its own heading (a diagram description, meeting notes): `client-section <client> --title T --from <file in <state>/tmp/>`;
    - then always the Log entry: `client-log <client> --summary S --source <source> [--date D]` (the date defaults to today in `user.timezone`; the source goes in `_(fonte: ...)_`).
-   An error `unknown-client` or `ambiguous-client` lists `candidates`: ask, never guess. `invalid-field` means a value had a newline or control character (a table cell also cannot hold `|`): rewrite it on one line and retry.
+   An error `unknown-client` or `ambiguous-client` lists `candidates`: ask, never guess. `section-is-structured`: the title is one of the fixed sections (people, stack, projects, log); use the matching `client-person`, `client-add` or `client-log` instead. `invalid-field` means a value had a newline or control character (a table cell also cannot hold `|`): rewrite it on one line and retry.
 6. Run `sec.py commit "sec: <short summary>"`, then show the changed lines (`sec.py diff-last`).
 
 ## Corrections and completions
@@ -125,7 +125,7 @@ Reference documents the person keeps (team, tools, how each source works) live i
 
 ## Check
 
-`sec.py check` and `sec.py config check`; list each problem with its line. Read-only.
+`sec.py check` and `sec.py config check`; list each problem with its item id. `sec.py db status` says whether `sec.db` and `sec.sql` agree, and `sec.py db meta` shows the stored notes from the old files (pending preamble, lines that did not parse as items). Read-only.
 
 ## Print
 
