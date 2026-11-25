@@ -9,6 +9,13 @@ from seclib import SecError, slack
 CFG = {"slack": {"prefix": "sec"}, "user": {"slack_user": "UEXAMPLE01", "timezone": "America/Sao_Paulo"}}
 SLACK = "slack"
 
+@pytest.fixture
+def data_dir(data_dir):
+    """Shared fixture upgraded to schema 2 (sec.db + sec.sql)."""
+    from v2_helpers import to_v2
+    return to_v2(data_dir)
+
+
 
 def run(fixtures_dir, name, seen=()):
     raw = json.loads((fixtures_dir / SLACK / f"{name}.json").read_text())

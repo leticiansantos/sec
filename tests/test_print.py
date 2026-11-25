@@ -9,6 +9,13 @@ from seclib import SecError, printcmd
 
 NOW = 1_700_000_000.0
 
+@pytest.fixture
+def data_dir(data_dir):
+    """Shared fixture upgraded to schema 2 (sec.db + sec.sql)."""
+    from v2_helpers import to_v2
+    return to_v2(data_dir)
+
+
 
 def touch(path, age_min, data=b"synthetic"):
     path.write_bytes(data)
