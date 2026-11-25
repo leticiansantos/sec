@@ -97,6 +97,18 @@ def check_data_dir(data, code_root=None) -> Path:
     return data
 
 
+# Local files that must never reach git: the database, its journals and the tool's temp files.
+def _is_local(name: str) -> bool:
+    return name.startswith("sec.db") or name.startswith(".sec.")
+
+
+def _add_all(data) -> None:
+    """Stage every change except the local database files (named, so git does not warn about ignores)."""
+    files = _dirty(data)
+    if files:
+        _git(data, "add", "-A", "--", *files)
+
+
 def _dirty(data) -> list[str]:
     out = _git(data, "status", "--porcelain", "-z", "--untracked-files=all").stdout
     files = []
@@ -108,7 +120,8 @@ def _dirty(data) -> list[str]:
             continue
         if e[0] in "RC":
             skip = True
-        files.append(e[3:])
+        if not _is_local(e[3:]):
+            files.append(e[3:])
     return files
 
 
@@ -120,7 +133,7 @@ def commit_manual(data, code_root=None):
     data = check_data_dir(data, code_root)
     if not _dirty(data):
         return None
-    _git(data, "add", "-A")
+    _add_all(data)
     _git(data, "commit", "-q", "-m", MANUAL_SUBJECT)
     return _git(data, "rev-parse", "HEAD").stdout.strip()
 
@@ -134,11 +147,12 @@ def _db_status(data) -> str:
 def commit(data, message, paths=None, code_root=None):
     """Commit the tool's write as ``sec: <message>``. Returns sha or None if no change.
 
-    Refuses (``snapshot-required``) while ``sec.db`` has edits that ``sec.sql`` lacks.
+    Refuses (``snapshot-required``) while ``sec.db`` has edits that ``sec.sql`` lacks
+    (``db-changed``, ``conflict``, ``missing-sql``).
     """
     data = check_data_dir(data, code_root)
     state = _db_status(data)
-    if state in ("db-changed", "conflict"):
+    if state in ("db-changed", "conflict", "missing-sql"):
         raise GitOpsError("sec.db has edits that are not in sec.sql; run snapshot first",
                           "snapshot-required", status=state)
     message = message.strip()
@@ -151,7 +165,7 @@ def commit(data, message, paths=None, code_root=None):
             return None
         _git(data, "commit", "-q", "-m", message, "--", *map(str, paths))
     else:
-        _git(data, "add", "-A")
+        _add_all(data)
         if _git(data, "diff", "--cached", "--quiet", check=False).returncode == 0:
             return None
         _git(data, "commit", "-q", "-m", message)
@@ -173,10 +187,10 @@ def last_undoable(data):
     """Newest ``sec:`` commit that was not already reverted: (sha, subject) or None."""
     reverted = set()
     for sha, subject, body in _sec_commits(data):
-        if subject.startswith(UNDO_SUBJECT):
-            for line in body.splitlines():
-                if line.startswith("Reverts "):
-                    reverted.add(line.split()[1])
+        reverts = [l.split()[1] for l in body.splitlines()
+                   if l.startswith("Reverts ") and len(l.split()) > 1]
+        if (subject == UNDO_SUBJECT or subject.startswith(UNDO_SUBJECT + " ")) and reverts:
+            reverted.update(reverts)
             continue
         if sha not in reverted:
             return sha, subject
@@ -230,9 +244,10 @@ def undo(data, force=False, code_root=None, info=None):
     sha, subject = target
     touched = set(_files_of(data, sha))
     dirty = set(_dirty(data))
-    if _db_status(data) in ("db-changed", "conflict"):
-        dirty.add(db.SQL_NAME)
+    drift = _db_status(data) in ("db-changed", "conflict", "missing-sql")
     overlap = (touched & dirty) | _hand_committed(data, sha, touched)
+    if drift:  # unsaved db edits would be thrown away by the rebuild, whatever the commit touched
+        overlap.add(db.SQL_NAME)
     if overlap and not force:
         raise ManualEditConflict(overlap)
     if overlap:  # user confirmed: keep their hand edits in history, then revert
@@ -242,7 +257,8 @@ def undo(data, force=False, code_root=None, info=None):
     res = _git(data, "revert", "--no-commit", sha, check=False)
     if res.returncode != 0:
         _git(data, "revert", "--abort", check=False)
-        raise RevertConflict(f"cannot revert {sha[:7]}: {res.stderr.strip() or res.stdout.strip()}")
+        kept = " Your hand edits stay committed as a chore commit." if overlap else ""
+        raise RevertConflict(f"cannot revert {sha[:7]}: {res.stderr.strip() or res.stdout.strip()}.{kept}")
     detail = subject[len(PREFIX):].strip()
     _git(data, "commit", "-q", "-m", f"{UNDO_SUBJECT} {detail}", "-m", f"Reverts {sha}")
     action = refresh_db(data)
@@ -315,10 +331,9 @@ def _cmd_commit(args) -> int:
     data = load_context(args.data).data_dir
     # Hand edits are separated by `snapshot` BEFORE the write; at this point the
     # tree already holds the tool's change, so a snapshot here would swallow it.
-    pre = snapshot(data)[0] if args.pre_snapshot else None
     sha = commit(data, args.message)
     files = _files_of(data, sha) if sha else []
-    emit({"commit": sha, "files": files, "pre_commit": pre})
+    emit({"commit": sha, "files": files, "pre_commit": None})
     return EXIT_OK
 
 
@@ -360,8 +375,6 @@ def _cmd_week(args) -> int:
 def register(subparsers) -> None:
     p = subparsers.add_parser("commit", help="commit a tool write in the data repo as 'sec: ...'")
     p.add_argument("message")
-    p.add_argument("--pre-snapshot", action="store_true",
-                   help="commit pending hand edits first (only safe if the write has not happened yet)")
     p.set_defaults(func=_cmd_commit)
     p = subparsers.add_parser("snapshot", help="commit pending hand edits before a sec: write")
     p.add_argument("--keep-db", action="store_true",

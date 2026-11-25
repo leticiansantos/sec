@@ -27,6 +27,7 @@ from .pending import read_exact
 
 TOOL_SCHEMA = 2
 MIGRATIONS: dict[int, Callable[[Path, Callable[[str], str]], dict[str, str | None]]] = {}
+GITIGNORE_LINES = ("sec.db", "sec.db-journal", "sec.db-wal", "sec.db-shm", ".sec.db.*", ".sec.sql.*")
 REPORTS: dict[int, dict] = {}  # step -> summary of the last plan (read by ``apply``)
 _SCHEMA_LINE = re.compile(r"^(schema\s*=\s*)\d+(\s*(#.*)?)$", re.M)
 
@@ -113,7 +114,17 @@ def _step_1_to_2(data_dir: Path, read) -> dict[str, str | None]:
     with contextlib.closing(mem):
         text = db.dump(mem)
     REPORTS[1] = report
-    return {db.SQL_NAME: text, **{rel: None for rel in report["sources"]}}
+    migrate.refuse_ignored(data_dir, report["sources"])
+    out: dict[str, str | None] = {db.SQL_NAME: text, **{rel: None for rel in report["sources"]}}
+    try:
+        ignore = read(".gitignore")
+    except OSError:
+        ignore = ""
+    have = set(ignore.splitlines())
+    missing = [l for l in GITIGNORE_LINES if l not in have]
+    if missing:
+        out[".gitignore"] = ignore + ("" if not ignore or ignore.endswith("\n") else "\n") + "\n".join(missing) + "\n"
+    return out
 
 
 MIGRATIONS[1] = _step_1_to_2
@@ -165,12 +176,12 @@ def apply(data_dir: Path, dry_run: bool = False) -> dict:
                 _write_atomic(data_dir / rel, new)
         if db.SQL_NAME in changes:
             db.rebuild(data_dir)
+        result["commit"] = gitops.commit(data_dir, f"sec: upgrade schema {current}→{TOOL_SCHEMA}",
+                                         paths=sorted(changes))
     except BaseException:
         _restore(data_dir, changes, existed, had_db)
+        gitops._git(data_dir, "reset", "-q", "--", *sorted(changes), check=False)
         raise
-    paths = sorted(changes)
-    result["commit"] = gitops.commit(data_dir, f"sec: upgrade schema {current}→{TOOL_SCHEMA}",
-                                     paths=paths)
     migrate_cleanup(data_dir, changes)
     return result
 

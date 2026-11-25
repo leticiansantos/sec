@@ -158,6 +158,9 @@ def literal(value: Any) -> str:
             run.append(ch)
     if run or not parts:
         parts.append("'" + "".join(run).replace("'", "''") + "'")
+    # SQLite limits expression depth to 1000: group into parenthesized chunks of 64 (§4.2 rule 4)
+    while len(parts) > 64:
+        parts = ["(" + "||".join(parts[i:i + 64]) + ")" for i in range(0, len(parts), 64)]
     return "||".join(parts)
 
 
@@ -167,7 +170,12 @@ def dump(conn: sqlite3.Connection) -> str:
     for table in TABLES:
         cursor = conn.execute(f"SELECT * FROM {table} ORDER BY {_ORDER[table]}")  # noqa: S608
         for row in cursor:
-            out.append(f"INSERT INTO {table} VALUES({','.join(literal(v) for v in row)});\n")
+            try:
+                values = ",".join(literal(v) for v in row)
+            except TypeError as exc:
+                raise SecError("db-invalid", f"{table} holds a value the dump cannot store: {exc}",
+                               table=table, key=row[0] if row else None) from exc
+            out.append(f"INSERT INTO {table} VALUES({values});\n")
     out.append("COMMIT;\n")
     return "".join(out)
 
@@ -226,6 +234,8 @@ def load(sql_text: str, target: Path | None = None) -> sqlite3.Connection:
             raise SecError("sql-invalid", f"cannot load {SQL_NAME}: {exc}") from exc
         finally:
             conn.set_authorizer(None)
+        if _user_version(conn) > DB_SCHEMA:
+            _check_version(_user_version(conn))
         if conn.execute("PRAGMA foreign_key_check").fetchone():
             raise SecError("sql-invalid", f"{SQL_NAME} breaks a foreign key")
         conn.execute("INSERT OR REPLACE INTO _sync VALUES(1, ?)",
@@ -255,8 +265,8 @@ def _atomic_write(path: Path, data: bytes) -> None:
         raise
 
 
-def _remove_db_files(db_path: Path) -> None:
-    for suffix in ("", *_JOURNAL_SUFFIXES):
+def _remove_db_files(db_path: Path, keep_main: bool = False) -> None:
+    for suffix in (*(() if keep_main else ("",)), *_JOURNAL_SUFFIXES):
         with contextlib.suppress(FileNotFoundError):
             os.unlink(str(db_path) + suffix)
 
@@ -282,7 +292,7 @@ class _Inspection:
             self.sql_hash = _sha(self.sql_bytes)
         if self.db_path.exists():
             try:
-                uri = f"file:{self.db_path}?mode=ro"
+                uri = self.db_path.resolve().as_uri() + "?mode=ro"
                 self.conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5)
                 self.conn.execute("PRAGMA busy_timeout=5000")
                 row = self.conn.execute("SELECT sql_sha256 FROM _sync WHERE id = 1").fetchone()
@@ -290,9 +300,13 @@ class _Inspection:
                 self.db_hash = _sha(dump(self.conn).encode("utf-8"))
             except sqlite3.Error as exc:
                 self.close()
-                if self.sql_bytes is None:
+                name = getattr(exc, "sqlite_errorname", "") or ""
+                if name in ("SQLITE_BUSY", "SQLITE_LOCKED") or "locked" in str(exc):
+                    raise SecError("db-busy", f"{DB_NAME} is locked by another process; retry",
+                                   error=str(exc)) from exc
+                if name not in ("SQLITE_NOTADB", "SQLITE_CORRUPT") or self.sql_bytes is None:
                     raise SecError("db-unreadable", f"cannot read {DB_NAME}: {exc}") from exc
-                # unreadable db with a dump next to it: treat the db as missing
+                # not a database (or corrupt) with a dump next to it: rebuild from the dump
                 self.conn = None
         has_db = self.conn is not None
         if not has_db and self.sql_bytes is None:
@@ -490,7 +504,7 @@ def rebuild(data_dir: Path) -> None:
         finally:
             conn.close()
         # A stale journal next to the old db would be replayed into the new file.
-        _remove_db_files(db_path)
+        _remove_db_files(db_path, keep_main=True)
         os.replace(tmp_path, db_path)
     except BaseException:
         _remove_db_files(tmp_path)
@@ -536,9 +550,17 @@ def _cmd_rebuild(args) -> int:
     return EXIT_OK
 
 
+def _cmd_meta(args) -> int:
+    ctx = load_context(args.data)
+    with contextlib.closing(connect(ctx.data_dir)) as conn:
+        emit({"meta": dict(conn.execute("SELECT key, value FROM meta ORDER BY key COLLATE BINARY"))})
+    return EXIT_OK
+
+
 def register(subparsers) -> None:
     p = subparsers.add_parser("db", help="inspect or rebuild the SQLite data")
     sub = p.add_subparsers(dest="db_cmd", required=True)
+    sub.add_parser("meta", help="print the meta rows (preambles and free-text notes)").set_defaults(func=_cmd_meta)
     sub.add_parser("status", help="sync status of sec.db and sec.sql").set_defaults(func=_cmd_status)
     rb = sub.add_parser("rebuild", help="rebuild sec.db from sec.sql")
     rb.add_argument("--force", action="store_true", help="discard edits made directly in sec.db")

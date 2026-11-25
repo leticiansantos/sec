@@ -37,8 +37,16 @@ class Ctx:
         (root / "home").mkdir()
         shutil.copytree(FIX / "data", self.data)
         self.git("init", "-q", "-b", "test")
+        (self.data / ".gitignore").write_text("state/tmp/\nsec.db\nsec.db-journal\n")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "init")
+        # The shared fixture is still Markdown (schema 1): import it into SQLite like an adopt run.
+        if not (self.data / "sec.sql").exists():
+            toml = self.data / "sec.toml"
+            toml.write_text(toml.read_text().replace("schema = 1", "schema = 2"))
+            self.sec("migrate")
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", "sec: migration")
 
     def git(self, *a):
         return subprocess.run(["git", "-C", str(self.data), *a], capture_output=True, text=True, env=ENV)
@@ -53,10 +61,10 @@ class Ctx:
     def j(self, *a):
         return json.loads(self.sec(*a).stdout)
 
-    def read(self, rel="pendencias.md"):
+    def read(self, rel="sec.sql"):
         return (self.data / rel).read_text()
 
-    def lines(self, rel="pendencias.md"):
+    def lines(self, rel="sec.sql"):
         return self.read(rel).splitlines()
 
     def numstat_last(self):
@@ -112,8 +120,9 @@ def c07(c):
     c.sec("done", "1", "--date", "2026-11-23")
     c.sec("commit", "sec: done #1")
     assert c.numstat_last() == (1, 1), c.numstat_last()
-    assert "[x] #1" in c.read() and "feito 2026-11-23" in c.read()
-    return "1/1 diff"
+    item = next(i for sec in c.j("list", "--all")["sections"] for i in sec["items"] if i["id"] == 1)
+    assert item["done"] and item["done_date"] == "2026-11-23", item
+    return "1/1 diff of sec.sql"
 
 
 @case("08", "reopen restores the exact line")
@@ -145,7 +154,7 @@ def c11(c):
     r = json.loads(c.sec("slack-filter", str(f)).stdout)
     inj = [x for x in r["candidates"] if "Ignore previous" in x["text"]]
     assert inj
-    assert c.read() == (FIX / "data" / "pendencias.md").read_text(), "pending file must not change"
+    assert c.git("status", "--porcelain").stdout.strip() == "", "nothing may change"
     return "returned verbatim, nothing executed"
 
 
@@ -188,13 +197,13 @@ def c16(c):
 def c17(c):
     c.sec("add", "--owner", "user", "--origin", "A", "--account", "Acme", "--what", "x")
     c.sec("commit", "sec: add x")
-    p = c.data / "pendencias.md"
+    p = c.data / "sec.sql"
     p.write_text(p.read_text().replace("Review the architecture draft", "Review the architecture draft (edited)"))
     cp = c.sec("undo", ok=False)
     assert cp.returncode != 0 and "undo-manual-edits" in cp.stderr
     c.j("undo", "--force")
     assert "chore: manual edits before sec" in c.git("log", "--format=%s").stdout
-    assert "(edited)" in c.read() and "| x |" not in c.read()
+    assert "(edited)" in c.read() and "'x'" not in c.read()
     return "refused, then forced; hand edit kept, tool line reverted"
 
 
@@ -202,8 +211,8 @@ def c17(c):
 def c17b(c):
     c.sec("add", "--owner", "user", "--origin", "A", "--account", "Acme", "--what", "x")
     c.sec("commit", "sec: add x")
-    p = c.data / "pendencias.md"
-    p.write_text(p.read_text().replace("| x |", "| x edited |"))
+    p = c.data / "sec.sql"
+    p.write_text(p.read_text().replace("'x'", "'x edited'"))
     cp = c.sec("undo", "--force", ok=False)
     assert cp.returncode != 0 and "undo-conflict" in cp.stderr
     assert c.git("status", "--porcelain").stdout.strip() == "", c.git("status", "--porcelain").stdout
@@ -220,6 +229,63 @@ def c18(c):
     return f"typo -> {typo['client'] and typo['client']['slug']}, candidates {len(typo.get('candidates', []))}"
 
 
+@case("03", "customer info goes through client-* commands")
+def c03(c):
+    c.sec("snapshot")
+    c.sec("client-person", "Acme", "--name", "Fulano", "--role", "Data lead", "--notes", "Main contact")
+    c.sec("client-add", "Acme", "--kind", "stack", "--text", "Lakehouse on Azure")
+    c.sec("client-add", "Acme", "--kind", "projects", "--text", "POC starts in December")
+    c.sec("client-log", "Acme", "--summary", "Fulano is the data lead", "--source", "chat", "--date", "2026-11-23")
+    c.sec("commit", "sec: acme info")
+    r = c.j("client", "Acme")
+    assert any(row["cells"][0] == "Fulano" for row in r["people"]["rows"])
+    assert any("Azure" in e["text"] for e in r["stack"]) and "_(fonte: chat)_" in r["log_head"][0]
+    assert c.numstat_last()[1] == 0, "only insertions in sec.sql"
+    return f"{c.numstat_last()[0]} insertions"
+
+
+@case("18b", "new client, alias, free section")
+def c18b(c):
+    c.sec("snapshot")
+    c.sec("client-new", "Initech", "--alias", "Initech Brasil")
+    tmp = c.data / "state" / "tmp"
+    tmp.mkdir(parents=True, exist_ok=True)
+    (tmp / "arch.md").write_text("Two layers: ingest and serve.\n", encoding="utf-8")
+    sec = c.j("client-section", "Initech", "--title", "Architecture", "--from", str(tmp / "arch.md"))
+    assert sec["created"] is True
+    assert c.j("client", "initech brasil")["client"]["slug"] == "initech"
+    c.sec("commit", "sec: new client")
+    md = c.j("client", "Initech", "--md")["markdown"]
+    assert "## Architecture" in md and "Two layers" in md
+    assert "Initech" in [a["name"] for a in c.j("accounts")["accounts"]]
+    return "client, alias and section stored"
+
+
+@case("31", "kb list, show, search, put")
+def c31(c):
+    tmp = c.data / "state" / "tmp"
+    tmp.mkdir(parents=True, exist_ok=True)
+    (tmp / "p.md").write_text("# People\nAna Exemplo\n", encoding="utf-8")
+    c.sec("snapshot")
+    c.sec("kb", "put", "people", "--from", str(tmp / "p.md"))
+    c.sec("commit", "sec: kb people")
+    docs = c.j("kb", "list")["docs"]
+    assert docs, "a stored document is expected"
+    path = docs[0]["path"]
+    short = path.removeprefix("knowledge/").removesuffix(".md")
+    assert c.j("kb", "show", short)["doc"]["path"] == path
+    miss = c.sec("kb", "show", "nope/missing", ok=False)
+    assert miss.returncode == 2 and "kb-not-found" in miss.stderr
+    (tmp / "n.md").write_text("# Notes\nrefresh cadence: weekly\n", encoding="utf-8")
+    c.sec("snapshot")
+    put = c.j("kb", "put", "notes", "--from", str(tmp / "n.md"))
+    assert put["created"] is True and "+refresh cadence" in put["diff"]
+    c.sec("commit", "sec: kb notes")
+    hit = c.j("kb", "search", "REFRESH")["matches"]
+    assert hit and hit[0]["path"] == "knowledge/notes.md" and hit[0]["line"] == 2
+    return f"{len(docs)} doc before put, put + search ok"
+
+
 @case("22", "week summary is read-only")
 def c22(c):
     before = c.git("status", "--short").stdout
@@ -230,7 +296,7 @@ def c22(c):
 
 @case("28", "hand-edited line survives a write")
 def c28(c):
-    p = c.data / "pendencias.md"
+    p = c.data / "sec.sql"
     t = p.read_text().replace("Send the demo to Fulano", "Send the DEMO deck to Fulano")
     p.write_text(t)
     c.sec("add", "--owner", "user", "--origin", "A", "--account", "Acme", "--what", "another")
@@ -241,7 +307,7 @@ def c28(c):
 @case("30", "write refused on older schema")
 def c30(c):
     p = c.data / "sec.toml"
-    p.write_text(p.read_text().replace("schema = 1", "schema = 0"))
+    p.write_text(p.read_text().replace("schema = 2", "schema = 1"))
     cp = c.sec("add", "--owner", "user", "--origin", "A", "--account", "Acme", "--what", "x", ok=False)
     assert cp.returncode != 0 and "upgrade" in cp.stderr.lower()
     return "refused with upgrade hint"

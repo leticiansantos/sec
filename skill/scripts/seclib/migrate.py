@@ -34,6 +34,21 @@ DONE = "done"
 _CONTROL = P._CONTROL
 
 
+def split_lines(text):
+    """Lines on ``\\n`` only (``str.splitlines`` also splits on U+2028, U+0085, ...)."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def split_keepends(text):
+    return re.findall(r"[^\n]*\n|[^\n]+", text)
+
+
+_ITEMISH = re.compile(r"^\s*(?:~~)?\s*- \[[ xX]\]\s+#\d+")
+
+
 # ------------------------------------------------------------------ v1 pending file
 class MdDoc:
     """A v1 ``pendencias.md`` read line by line (kept for the migration only)."""
@@ -48,13 +63,23 @@ class MdDoc:
 
     @classmethod
     def parse(cls, text: str, sections: P.Sections) -> "MdDoc":
-        lines = text.splitlines(keepends=True)
+        lines = split_keepends(text)
         items, broken, notes = [], [], []
         owner = sub = section = None
         archived = False
         preamble_end = None
+        in_comment = False
         for n, line in enumerate(lines):
             body = line.rstrip("\r\n")
+            was_comment = in_comment
+            if "<!--" in body and "-->" not in body.split("<!--", 1)[1]:
+                in_comment = True
+            elif in_comment and "-->" in body:
+                in_comment = False
+            if was_comment or (in_comment and "<!--" in body):
+                if preamble_end is not None and body.strip():
+                    notes.append((section or "", sub or "", body))
+                continue
             h = P._HEAD.match(body)
             if h:
                 level, title = len(h.group(1)), h.group(2)
@@ -83,6 +108,9 @@ class MdDoc:
                 it.owner, it.subsection, it.line, it.raw = owner, sub, n, body
                 it.archived = archived
                 items.append(it)
+            elif _ITEMISH.match(body):  # looks like an item but is not one (indented, odd spacing)
+                broken.append((n + 1, body))
+                notes.append((section or "", sub or "", body))
             elif body.strip() and preamble_end is not None:
                 notes.append((section or "", sub or "", body))
         return cls(lines, items, broken, sections, notes, preamble_end)
@@ -184,14 +212,22 @@ def _fill_context(rest):
 
 def _convert(text, sections, today, legacy_date=None, legacy_origin=None):
     own_date, own_origin = legacy_date or today, legacy_origin or "A"
-    lines = text.splitlines(keepends=True)
+    lines = split_keepends(text)
     next_id = MdDoc.parse(text, sections).next_id()
     owner = sub = None
     in_done = False
     converted = skipped = headings = 0
+    in_comment = False
     for n, line in enumerate(lines):
         body = line.rstrip("\r\n")
         end = line[len(body):]
+        was_comment = in_comment
+        if "<!--" in body and "-->" not in body.split("<!--", 1)[1]:
+            in_comment = True
+        elif in_comment and "-->" in body:
+            in_comment = False
+        if was_comment or in_comment:
+            continue  # inside an HTML comment: never an item
         h = P._HEAD.match(body)
         if h:
             if len(h.group(1)) <= 2:
@@ -248,7 +284,7 @@ def _convert(text, sections, today, legacy_date=None, legacy_origin=None):
 
 def read_seed(path: Path):
     pairs = []
-    for n, raw in enumerate(P.read_exact(path).splitlines(), 1):
+    for n, raw in enumerate(split_lines(P.read_exact(path)), 1):
         line = re.sub(r"(^|\s)#(?!\d).*$", "", raw).strip()  # '#' comment unless it starts an id like #7
         if not line:
             continue
@@ -296,8 +332,8 @@ def migrate_text(text, cfg, today, pairs=(), legacy_date=None, legacy_origin=Non
     sections = P.Sections.from_config(cfg)
     new, converted, skipped, headings = _convert(text, sections, today, legacy_date, legacy_origin)
     doc = MdDoc.parse(new, sections)
-    if not doc.items and any(l.startswith("- ") for l in new.splitlines()):
-        found = [h.group(2) for h in (P._HEAD.match(l) for l in new.splitlines())
+    if not doc.items and any(l.startswith("- ") for l in split_lines(new)):
+        found = [h.group(2) for h in (P._HEAD.match(l) for l in split_lines(new))
                  if h and len(h.group(1)) == 2]
         raise SecError("migrate-no-items",
                        "found list lines but no pending section; expected level-2 headings starting with "
@@ -307,7 +343,7 @@ def migrate_text(text, cfg, today, pairs=(), legacy_date=None, legacy_origin=Non
     if pairs:
         new = _link(new, sections, pairs)
         doc = MdDoc.parse(new, sections)
-    problems = doc.check() if new != text else []
+    problems = doc.check()
     if problems:  # never hand back (or write) a file that `check` would reject
         raise SecError("migrate-check-failed", "the migrated file would not pass check; nothing written",
                        exit_code=EXIT_FINDINGS,
@@ -354,8 +390,20 @@ def _canon(line):
 
 
 def canon_lines(text):
-    text = text[1:] if text.startswith("﻿") else text
-    return [c for c in (_canon(l) for l in text.splitlines()) if c]
+    """Comparison form N: no BOM or trailing space, table rows by their cells, blank runs
+    collapsed to one, blank lines next to a heading and at both ends dropped."""
+    text = text[1:] if text.startswith("\ufeff") else text
+    out = []
+    for line in split_lines(text):
+        c = _canon(line)
+        if c == "" and (not out or out[-1] == "" or out[-1].startswith("#")):
+            continue
+        if c.startswith("#") and out and out[-1] == "":
+            out.pop()
+        out.append(c)
+    while out and out[-1] == "":
+        out.pop()
+    return out
 
 
 def _cells(line):
@@ -366,18 +414,36 @@ def _cells(line):
 
 
 # -- accounts index
+INDEX_HEADER = ["account", "slug", "aliases", "file"]
+
+
+def _split_aliases(raw):
+    return [a.strip() for a in re.split(r"[,;]", raw) if a.strip() and a.strip() not in ("—", "-")]
+
+
 def parse_accounts_text(text):
-    """(rows, preamble): index rows and the lines that are not part of the table."""
-    rows, other = [], []
-    for line in text.splitlines():
+    """``(rows, preamble)`` for an index with the v1 header ``Account | Slug | Aliases | File``;
+    ``None`` for any other layout (the caller then keeps the file verbatim as a kb document).
+    A table row with a different number of cells is lossy."""
+    rows, other, header = [], [], None
+    for line in split_lines(text):
         cells = _cells(line)
         if cells is None:
             other.append(line)
             continue
-        if len(cells) < 4 or set(cells[0]) <= set("-: ") or cells[0].lower() == "account":
+        if header is None:
+            header = [_fold(c) for c in cells]
+            if header != INDEX_HEADER:
+                return None
             continue
+        if all(set(c) <= set("-: ") for c in cells):
+            continue
+        if len(cells) != 4:
+            _lossy(["accounts index"], f"index row has {len(cells)} cells, expected 4: {line[:80]}")
         rows.append({"name": cells[0], "slug": cells[1], "file": cells[3],
-                     "aliases": [a.strip() for a in cells[2].split(",") if a.strip()]})
+                     "aliases": _split_aliases(cells[2])})
+    if header is None:
+        return None if text.strip() else ([], "")
     return rows, "\n".join(_strip_blank_edges(other))
 
 
@@ -388,23 +454,25 @@ def _aliases_from_preamble(preamble):
             raw = m.group(1).strip()
             if raw in ("", "—", "-"):
                 return []
-            return [a.strip() for a in re.split(r"[,;]", raw) if a.strip() and a.strip() != "—"]
+            return _split_aliases(raw)
     return []
 
 
 # -- one client file
 def _table_of(body):
-    """(intro lines, columns, rows) when ``body`` is optional intro + one table; else None."""
+    """(intro lines, columns, rows) when ``body`` is optional intro + one table; else None.
+    A blank line ends the table; anything but blank lines after it is not a fit."""
     start = next((i for i, l in enumerate(body) if l.lstrip().startswith("|")), None)
     if start is None:
         return None
-    table = []
+    table, ended = [], False
     for line in body[start:]:
         if not line.strip():
-            continue
-        if not line.lstrip().startswith("|"):
+            ended = True
+        elif ended or not line.lstrip().startswith("|"):
             return None
-        table.append(line)
+        else:
+            table.append(line)
     if len(table) < 2:
         return None
     header, sep, rows = _cells(table[0]), _cells(table[1]), [_cells(l) for l in table[2:]]
@@ -449,6 +517,18 @@ def _log_of(body):
     return body[:first], out
 
 
+def _intro_text(lines, keep_gap):
+    """Intro of a structured section. A blank line between the intro and the rows is kept as a
+    trailing newline so the section renders back with the same gap."""
+    lines = list(lines)
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    gap = bool(lines) and not lines[-1].strip()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines) + ("\n" if lines and gap and keep_gap else "")
+
+
 def parse_client_md(text):
     """``{"title", "preamble", "sections": [{"title", "kind", "intro", "columns", "rows"}]}``.
 
@@ -457,7 +537,7 @@ def parse_client_md(text):
     """
     from . import clients  # noqa: PLC0415
 
-    lines = (text[1:] if text.startswith("﻿") else text).splitlines()
+    lines = [l.rstrip("\r") for l in split_lines(text[1:] if text.startswith("\ufeff") else text)]
     title = None
     first = 0
     for i, line in enumerate(lines):
@@ -489,14 +569,20 @@ def parse_client_md(text):
                    "log": _log_of}[kind](body)
             if fit is not None:
                 cand = {"title": block["title"], "kind": kind,
-                        "intro": "\n".join(_strip_blank_edges(fit[0])),
+                        "intro": _intro_text(fit[0], True),
                         "columns": fit[1] if kind == "people" else None,
                         "rows": fit[2] if kind == "people" else fit[1]}
-                if canon_lines("\n".join(_section_lines(cand))) == canon_lines("\n".join(body)):
+                same = (_nonblank if kind != "people" else canon_lines)
+                if same("\n".join(_section_lines(cand))) == same("\n".join(body)):
                     sec = cand
                     used.add(kind)
         sections.append(sec)
     return {"title": title, "preamble": "\n".join(_strip_blank_edges(pre)), "sections": sections}
+
+
+def _nonblank(text):
+    """Comparison for stack, projects and log: blank lines between rows are cosmetic."""
+    return [c for c in canon_lines(text) if c]
 
 
 def _section_lines(sec):
@@ -547,10 +633,11 @@ def _read_text(path, rel):
                        file=rel) from exc
 
 
-def _safe_rel(rel, base, what):
+def _safe_rel(rel, what):
+    """The File cell is only checked (it is no longer used): no absolute path, no ``..``."""
     p = PurePosixPath(rel)
-    if p.is_absolute() or ".." in p.parts or p.parts[:len(PurePosixPath(base).parts)] != PurePosixPath(base).parts:
-        raise SecError("invalid-path", f"{what} path is outside the clients folder", file=rel)
+    if p.is_absolute() or ".." in p.parts:
+        raise SecError("invalid-path", f"{what} path must be relative and stay inside the data folder", file=rel)
     return rel
 
 
@@ -611,16 +698,22 @@ def _import_clients(data_dir, cfg, mem, report):
     if index_path.is_file():
         irel = index_path.relative_to(data_dir).as_posix()
         report["sources"].append(irel)
-        rows, preamble = parse_accounts_text(_read_text(index_path, irel))
-        if preamble:
-            mem.execute("INSERT INTO meta VALUES('accounts.preamble', ?)", (preamble,))
+        parsed_index = parse_accounts_text(_read_text(index_path, irel))
+        if parsed_index is None:
+            report["accounts_index"] = "kb"  # another layout: the file is kept verbatim as a kb doc
+        else:
+            rows, preamble = parsed_index
+            report["accounts_index"] = "table"
+            if preamble:
+                mem.execute("INSERT INTO meta VALUES('accounts.preamble', ?)", (preamble,))
     taken, entries, claimed = set(), [], set()
     for row in rows:
         slug = row["slug"]
         if not _SLUG.match(slug) or slug in taken:
             _lossy([cfg["paths"]["accounts"]], f"index slug {slug!r} is invalid or repeated")
         taken.add(slug)
-        rel = _safe_rel(row["file"], cbase, "client file")
+        _safe_rel(row["file"], "client file")
+        rel = f"{cbase}/{slug}.md"  # rows are linked to their file by slug
         claimed.add(rel)
         entries.append((slug, row["name"], row["aliases"], rel))
     for path in _client_files(data_dir, cfg):
@@ -651,7 +744,7 @@ def _import_clients(data_dir, cfg, mem, report):
             report[k] += counts[k]
         report["sections_text"] += counts["text"]
         if source is not None:
-            want, got = canon_lines(source), canon_lines(clients.render_md(mem, slug))
+            want, got = _nonblank(source), _nonblank(clients.render_md(mem, slug))
             if want != got:
                 bad.append((rel, _first_diff(want, got)))
     if bad:
@@ -662,7 +755,7 @@ def _import_kb(data_dir, cfg, mem, report):
     kdir = data_dir / "knowledge"
     if not kdir.is_dir():
         return
-    skip = {(data_dir / cfg["paths"]["accounts"]).resolve()}
+    skip = set() if report.get("accounts_index") == "kb" else {(data_dir / cfg["paths"]["accounts"]).resolve()}
     assets = (data_dir / cfg["paths"]["assets"]).resolve()
     cdir = (data_dir / cfg["paths"]["clients"]).resolve()
     for path in sorted(kdir.rglob("*.md")):
@@ -674,7 +767,7 @@ def _import_kb(data_dir, cfg, mem, report):
             continue
         rel = path.relative_to(data_dir).as_posix()
         body = _read_text(path, rel)
-        m = next((_H1.match(l) for l in body.lstrip("﻿").splitlines() if _H1.match(l)), None)
+        m = next((_H1.match(l) for l in split_lines(body.lstrip("\ufeff")) if _H1.match(l)), None)
         title = m.group(1) if m else path.stem
         mem.execute("INSERT INTO kb_docs VALUES(?,?,?)", (rel, title, body))
         report["sources"].append(rel)
@@ -713,7 +806,7 @@ def import_markdown(data_dir, cfg, *, today, pairs=(), legacy_date=None, legacy_
     mem.execute("PRAGMA foreign_keys=ON")
     report = {"items": 0, "clients": 0, "people": 0, "stack": 0, "projects": 0, "log": 0,
               "sections_text": 0, "kb_docs": 0, "state_keys": 0, "notes": [], "converted": 0,
-              "skipped": 0, "headings_rewritten": 0, "unindexed": [], "sources": []}
+              "skipped": 0, "headings_rewritten": 0, "unindexed": [], "sources": [], "accounts_index": None}
     try:
         _import_pending(data_dir, cfg, mem, report, today, pairs, legacy_date, legacy_origin)
         _import_clients(data_dir, cfg, mem, report)
@@ -737,29 +830,35 @@ def seed_pairs(data_dir, seed=None):
 
 
 def _has_data(data_dir):
-    try:
-        conn = db.connect(data_dir)
-    except SecError as exc:
-        if exc.code == "db-missing":
-            return False
-        raise
-    with contextlib.closing(conn):
-        return bool(conn.execute("SELECT 1 FROM items UNION ALL SELECT 1 FROM clients LIMIT 1").fetchone())
+    """True when any table except ``state`` already holds rows (nothing is ever deleted)."""
+    rows = db.status(data_dir)["rows"]
+    return any(n for table, n in rows.items() if table != "state")
 
 
 def copy_into(data_dir, mem):
-    """Replace the tables of ``sec.db`` with the contents of ``mem`` (state rows are merged)."""
+    """Insert the contents of ``mem`` into an empty ``sec.db`` (state rows are merged)."""
     db.init(data_dir)
     with db.write(data_dir) as conn:
-        for table in reversed(db.TABLES):
-            if table != "state":
-                conn.execute(f"DELETE FROM {table}")  # noqa: S608
         for table in db.TABLES:
             rows = mem.execute(f"SELECT * FROM {table}").fetchall()  # noqa: S608
             if rows:
                 marks = ",".join("?" * len(rows[0]))
                 verb = "INSERT OR REPLACE" if table == "state" else "INSERT"
                 conn.executemany(f"{verb} INTO {table} VALUES({marks})", rows)  # noqa: S608
+
+
+def refuse_ignored(data_dir, rels):
+    """A git-ignored source would be deleted and could not be committed back: refuse."""
+    from . import gitops  # noqa: PLC0415
+
+    if gitops._git(data_dir, "rev-parse", "--git-dir", check=False).returncode != 0:
+        return
+    bad = [r for r in rels
+           if gitops._git(data_dir, "check-ignore", "-q", "--", r, check=False).returncode == 0]
+    if bad:
+        raise SecError("migrate-ignored-source",
+                       "these files are ignored by git, so deleting them could not be undone; "
+                       "un-ignore or move them first", exit_code=EXIT_FINDINGS, files=sorted(bad))
 
 
 def remove_sources(data_dir, rels):
@@ -795,6 +894,7 @@ def _cmd_migrate(args) -> int:
         if not sources:
             emit(out)
             return EXIT_OK
+        refuse_ignored(data_dir, sources)
         lines = db.dump(mem).count("\n")
         out["diff"] = f"{db.SQL_NAME}: +{lines} lines; removed: {len(sources)} files"
         if not args.dry_run:

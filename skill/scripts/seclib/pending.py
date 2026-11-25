@@ -144,7 +144,7 @@ def parse_item_line(text: str):
     return item
 
 
-_CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")  # every control char except tab
+_CONTROL = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029]")  # control chars (C0, C1, separators) except tab
 
 
 def _validate_fields(**fields):

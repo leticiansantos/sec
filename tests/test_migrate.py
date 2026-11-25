@@ -308,9 +308,11 @@ def test_defaults_unchanged_without_legacy_flags():
     assert (bullet.date, bullet.origin) == ("2026-11-23", "A")
 
 
-def test_noop_on_an_already_failing_file_does_not_fail():
+def test_an_already_failing_file_is_refused_not_ignored():
     text = "## Minhas (Fulano)\n- [ ] #5 2026-01-01 (A) | Acme | one | —\n- [ ] #5 2026-01-02 (A) | Acme | two | —\n"
-    assert run2(text, CFG)[0] == text   # nothing to migrate: stays a plain no-op (check reports it)
+    with pytest.raises(SecError) as e:
+        run(text)
+    assert e.value.code == "migrate-check-failed" and e.value.exit_code == 1
 
 
 # ---- v2: md -> SQLite import (CONTRACTS §3.6, §4.4, §4.5)
@@ -464,7 +466,7 @@ def test_item_outside_a_known_section_is_lossy(md_folder):
     md_folder.write("pendencias.md", "## Rascunho\n- [ ] #1 2026-11-02 (A) | Acme | Do it | —\n")
     with pytest.raises(SecError) as e:
         imp(md_folder.path)
-    assert e.value.code == "migrate-lossy" and e.value.exit_code == 1 and e.value.details["files"] == ["pendencias.md"]
+    assert e.value.code == "migrate-check-failed" and e.value.exit_code == 1
 
 
 def test_odd_client_file_is_lossless(md_folder):
@@ -645,5 +647,156 @@ def test_cli_lossy_import_writes_nothing(cli):
     (cli.root / "pendencias.md").write_text("- [ ] #1 2026-11-02 (A) | Acme | Floating | —\n## Minhas (Fulano)\n")
     (cli.root / "links-seed.txt").unlink()
     code, out, err = cli("migrate")
-    assert code == 1 and err["error"] == "migrate-lossy", err
+    assert code == 1 and err["error"] == "migrate-check-failed", err
     assert (cli.root / "knowledge/people.md").exists() and db.status(cli.root)["rows"]["kb_docs"] == 0
+
+
+# ---- review fixes
+def test_index_with_another_header_is_kept_verbatim_as_kb_doc(md_folder):
+    text = "# Accounts\n\n| Account | Slug | Aliases |\n|---|---|---|\n| Acme | acme | A1 |\n| Initech | initech | |\n"
+    md_folder.write("knowledge/accounts.md", text)
+    mem, rep = imp(md_folder.path)
+    with contextlib.closing(mem):
+        assert rep["accounts_index"] == "kb"
+        assert mem.execute("SELECT body FROM kb_docs WHERE path='knowledge/accounts.md'").fetchone()[0] == text
+        slugs = {r[0] for r in mem.execute("SELECT slug FROM clients")}
+        assert slugs == {"acme", "globex"}            # clients come from the files only
+        assert "knowledge/accounts.md" in rep["sources"]
+
+
+def test_v1_index_row_with_a_wrong_cell_count_is_lossy(md_folder):
+    md_folder.write("knowledge/accounts.md", ACCOUNTS + "| Initech | initech | knowledge/clients/initech.md |\n")
+    with pytest.raises(SecError) as e:
+        imp(md_folder.path)
+    assert e.value.code == "migrate-lossy"
+
+
+def test_index_aliases_dash_and_semicolon(md_folder):
+    md_folder.write("knowledge/accounts.md", ACCOUNTS.replace("| Acme Corp |", "| Acme Corp; ACME ; — |")
+                    .replace("| Globex | globex |  |", "| Globex | globex | — |"))
+    mem, _ = imp(md_folder.path)
+    with contextlib.closing(mem):
+        assert json.loads(mem.execute("SELECT aliases FROM clients WHERE slug='acme'").fetchone()[0]) == ["Acme Corp", "ACME"]
+        assert mem.execute("SELECT aliases FROM clients WHERE slug='globex'").fetchone()[0] == "[]"
+
+
+@pytest.mark.parametrize("cell", ["knowledge/clients/acme.md", "clients/acme.md", "acme.md"])
+def test_file_column_links_by_slug(md_folder, cell):
+    md_folder.write("knowledge/accounts.md", ACCOUNTS.replace("knowledge/clients/acme.md", cell))
+    mem, rep = imp(md_folder.path)
+    with contextlib.closing(mem):
+        assert mem.execute("SELECT title FROM clients WHERE slug='acme'").fetchone()[0] == "Acme"
+        assert rep["unindexed"] == []
+
+
+@pytest.mark.parametrize("cell", ["/etc/x.md", "../x.md", "knowledge/../../x.md"])
+def test_file_column_refuses_absolute_and_dotdot(md_folder, cell):
+    md_folder.write("knowledge/accounts.md", ACCOUNTS.replace("knowledge/clients/acme.md", cell))
+    with pytest.raises(SecError) as e:
+        imp(md_folder.path)
+    assert e.value.code == "invalid-path"
+
+
+@pytest.mark.parametrize("line", [
+    "  - [ ] #3 2026-11-02 (A) | Acme | Indented | —",
+    "- [ ] #3 2026-11-02 (A) | Acme | Has | pipe | in | text | — | extra",
+    "- [ ]  #3 2026-11-02 (A) | Acme | Two spaces | —",
+])
+def test_item_like_line_that_does_not_parse_is_refused_even_unchanged(line):
+    text = f"## Minhas (Fulano)\n- [ ] #1 2026-11-02 (A) | Acme | ok | —\n{line}\n"
+    with pytest.raises(SecError) as e:
+        migrate.migrate_text(text, CFG, "2026-11-23")
+    assert e.value.code == "migrate-check-failed"
+
+
+def test_u2028_inside_an_item_does_not_split_the_line():
+    text = "## Minhas (Fulano)\n- [ ] #1 2026-11-02 (A) | Acme | one two | —\n"
+    new, _ = migrate.migrate_text(text, CFG, "2026-11-23")
+    doc = Doc.parse(new, Sections.from_config(CFG))
+    assert [i.what for i in doc.items] == ["one two"]
+
+
+def test_html_comment_lines_in_pending_are_notes_not_items(md_folder):
+    text = ("## Minhas (Fulano)\n<!-- template:\n- [ ] #9 2026-11-02 (A) | Acme | not real | —\n- plain bullet\n-->\n"
+            "- [ ] #1 2026-11-02 (A) | Acme | real | —\n")
+    md_folder.write("pendencias.md", text)
+    (md_folder.path / "links-seed.txt").unlink()
+    mem, _ = imp(md_folder.path)
+    with contextlib.closing(mem):
+        assert [r[0] for r in mem.execute("SELECT id FROM items")] == [1]
+        notes = dict(mem.execute("SELECT key, value FROM meta"))["pending.notes"]
+        assert "not real" in notes and "plain bullet" in notes
+
+
+def test_blank_line_ends_a_people_table_and_two_tables_do_not_merge(md_folder):
+    text = ("# Acme\n\n## People\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n| c | d |\n|---|---|\n| 3 | 4 |\n")
+    md_folder.write("knowledge/clients/acme.md", text)
+    mem, _ = imp(md_folder.path)
+    with contextlib.closing(mem):
+        assert mem.execute("SELECT kind FROM client_sections WHERE client='acme'").fetchall() == [("text",)]
+        assert migrate.canon_lines(clients.render_md(mem, "acme")) == migrate.canon_lines(text)
+
+
+def test_blank_runs_are_collapsed_not_dropped_by_the_gate(md_folder):
+    text = "# Acme\n\n## Notes\n\nline one\n\nline two\n"
+    md_folder.write("knowledge/clients/acme.md", text)
+    mem, _ = imp(md_folder.path)
+    with contextlib.closing(mem):
+        assert mem.execute("SELECT intro FROM client_sections WHERE client='acme'").fetchone()[0] == "line one\n\nline two"
+    assert migrate.canon_lines("a\n\n\n\nb\n") == ["a", "", "b"]
+
+
+def test_u2028_in_a_client_file_is_not_a_line_break(md_folder):
+    md_folder.write("knowledge/clients/acme.md", "# Acme\n\n## Notes\n\none two\n")
+    mem, _ = imp(md_folder.path)
+    with contextlib.closing(mem):
+        assert mem.execute("SELECT intro FROM client_sections WHERE client='acme'").fetchone()[0] == "one two"
+
+
+def test_cli_refuses_to_import_over_other_tables(cli):
+    with db.write(cli.root) as conn:
+        conn.execute("INSERT INTO kb_docs VALUES('knowledge/mine.md', 'Mine', 'x')")
+    code, _, err = cli("migrate")
+    assert code == 2 and err["error"] == "db-exists"
+    assert db.connect(cli.root).execute("SELECT count(*) FROM kb_docs").fetchone()[0] == 1
+
+
+def test_git_ignored_source_is_refused_before_anything_is_deleted(cli):
+    (cli.root / ".gitignore").write_text("sec.db\nknowledge/sources/\n")
+    cli.repo.git("rm", "-r", "-q", "--cached", "knowledge/sources")   # untracked and ignored
+    cli.repo.commit_all("ignore")
+    for argv in (("migrate",), ("migrate", "--dry-run")):
+        code, _, err = cli(*argv)
+        assert code == 1 and err["error"] == "migrate-ignored-source"
+        assert err["details"]["files"] == ["knowledge/sources/slack.md"]
+    assert (cli.root / "knowledge/sources/slack.md").exists() and (cli.root / "pendencias.md").exists()
+    assert db.status(cli.root)["rows"]["items"] == 0
+
+
+def test_the_notes_and_preambles_are_readable_with_db_meta(cli, capsys):
+    cli.repo.write("pendencias.md", "# Top\n\n## Minhas (Fulano)\nstray remark\n- [ ] #1 2026-11-02 (A) | Acme | x | —\n")
+    (cli.root / "links-seed.txt").unlink()
+    assert cli("migrate", "--date", "2026-11-23")[0] == 0
+    code, out, _ = cli("db", "meta")
+    assert code == 0 and "stray remark" in out["meta"]["pending.notes"] and out["meta"]["pending.preamble"].startswith("# Top")
+
+
+def test_blank_lines_between_rows_are_cosmetic_for_stack_projects_and_log(md_folder):
+    text = ("# Acme\n\n## Stack\n\n- Cloud: x\n\n- Orchestration: y\n  continued\n\n## Projects\n\n- P1\n\n- P2\n\n"
+            "## Log\n\n- 2026-11-02: two\n\n- 2026-11-01: one\n")
+    md_folder.write("knowledge/clients/acme.md", text)
+    mem, rep = imp(md_folder.path)
+    with contextlib.closing(mem):
+        assert [r[0] for r in mem.execute("SELECT kind FROM client_sections WHERE client='acme' ORDER BY pos")] == \
+            ["stack", "projects", "log"]
+        assert rep["stack"] == 2 and rep["projects"] == 2 and rep["log"] == 2 and rep["sections_text"] == 0
+        assert [r[0] for r in mem.execute("SELECT id FROM log WHERE client='acme' ORDER BY id DESC")] == [2, 1]
+        assert migrate._nonblank(clients.render_md(mem, "acme")) == migrate._nonblank(text)
+
+
+def test_people_table_still_ends_at_a_blank_line(md_folder):
+    text = "# Acme\n\n## People\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n| 3 | 4 |\n"
+    md_folder.write("knowledge/clients/acme.md", text)
+    mem, _ = imp(md_folder.path)
+    with contextlib.closing(mem):
+        assert mem.execute("SELECT kind FROM client_sections WHERE client='acme'").fetchall() == [("text",)]

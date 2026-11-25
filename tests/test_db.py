@@ -342,6 +342,94 @@ def test_newer_schema_is_tool_too_old(folder):
     assert not (folder / "sec.db").exists()
 
 
+# -- review fixes ------------------------------------------------------------
+
+def test_thousands_of_control_chars_round_trip_and_reload(folder):
+    body = "line\r\n" * 2500 + "end\x01"
+    with db.write(folder) as conn:
+        conn.execute("INSERT INTO kb_docs VALUES('knowledge/big.md', 'Big', ?)", (body,))
+    (folder / "sec.db").unlink()                     # a clone has only sec.sql
+    assert db.connect(folder).execute("SELECT body FROM kb_docs").fetchone()[0] == body
+    with db.write(folder) as conn:                   # rebuild + write
+        assert conn.execute("SELECT body FROM kb_docs").fetchone()[0] == body
+    assert db.status(folder)["status"] == "clean"
+
+
+def test_literal_chunks_stay_shallow():
+    lit = db.literal("\r" * 5000)
+    assert lit.count("char(13)") == 5000 and lit.count("||") < 5100
+    conn = _fresh()
+    conn.execute("INSERT INTO meta VALUES('k', ?)", ("\r" * 5000,))
+    assert db.dump(db.load(db.dump(conn))) == db.dump(conn)
+
+
+def test_path_with_hash_and_question_mark(tmp_path):
+    d = tmp_path / "a#b?c%d"
+    db.init(d)
+    c = sqlite3.connect(d / "sec.db")
+    c.execute("INSERT INTO clients(slug, name) VALUES('hand', 'Hand')")
+    c.commit()
+    c.close()
+    assert db.status(d)["status"] == "db-changed"
+    assert not (tmp_path / "a").exists()
+
+
+def test_locked_db_is_busy_not_rebuilt(folder):
+    _hand_edit(folder)
+    locker = sqlite3.connect(folder / "sec.db", isolation_level=None)
+    locker.execute("BEGIN EXCLUSIVE")
+    try:
+        with pytest.raises(SecError) as e:
+            db.connect(folder, write=True)
+        assert e.value.code == "db-busy"
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()
+    assert db.status(folder)["status"] == "db-changed"   # the hand edit survived
+    assert db.sync(folder)["action"] == "dumped"
+
+
+def test_invalid_utf8_in_db_is_unreadable_not_rebuilt(folder):
+    c = sqlite3.connect(folder / "sec.db")
+    c.text_factory = bytes
+    c.execute("INSERT INTO meta VALUES('k', CAST(x'ff' AS TEXT))")
+    c.commit()
+    c.close()
+    with pytest.raises(SecError) as e:
+        db.connect(folder, write=True)
+    assert e.value.code == "db-unreadable" and (folder / "sec.db").exists()
+
+
+def test_blob_and_real_values_are_db_invalid(folder):
+    c = sqlite3.connect(folder / "sec.db")
+    c.execute("INSERT INTO meta VALUES('k', x'0102')")
+    c.commit()
+    c.close()
+    with pytest.raises(SecError) as e:
+        db.status(folder)
+    assert e.value.code == "db-invalid" and e.value.details["table"] == "meta"
+
+
+def test_newer_sql_without_sync_is_tool_too_old(folder):
+    (folder / "sec.sql").write_text("PRAGMA user_version=9;\nBEGIN TRANSACTION;\nCREATE TABLE x(a);\nCOMMIT;\n")
+    (folder / "sec.db").unlink()
+    with pytest.raises(SecError) as e:
+        db.connect(folder)
+    assert e.value.code == "tool-too-old"
+
+
+def test_rebuild_never_leaves_the_db_missing(folder, monkeypatch):
+    real_replace = db.os.replace
+    seen = []
+
+    def spy(src, dst):
+        seen.append((folder / "sec.db").exists())
+        return real_replace(src, dst)
+    monkeypatch.setattr(db.os, "replace", spy)
+    db.rebuild(folder)
+    assert seen == [True]
+
+
 # -- CLI --------------------------------------------------------------------
 
 def test_cli_status_and_rebuild(folder, monkeypatch, capsys):
@@ -369,3 +457,15 @@ def test_cli_is_registered_once():
     p = argparse.ArgumentParser()
     db.register(p.add_subparsers())
     assert p.parse_args(["db", "status"]).func is db._cmd_status
+
+
+def test_cli_meta(folder, monkeypatch, capsys):
+    import argparse
+
+    from seclib import Context
+
+    with db.write(folder) as conn:
+        conn.execute("INSERT INTO meta VALUES('pending.notes', 'a note')")
+    monkeypatch.setattr(db, "load_context", lambda _d: Context(data_dir=folder, config={}, source="--data"))
+    assert db._cmd_meta(argparse.Namespace(data=None)) == 0
+    assert json.loads(capsys.readouterr().out) == {"meta": {"pending.notes": "a note"}}
