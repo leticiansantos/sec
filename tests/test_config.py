@@ -43,6 +43,7 @@ def test_rule_order(tmp_path, monkeypatch):
     pointer = Path.home() / ".config" / "sec" / "path"
     pointer.parent.mkdir(parents=True)
     pointer.write_text(str(ptr) + "\n")
+    monkeypatch.delenv("SEC_DATA_DIR")                  # conftest sets a missing one: unset it here
     assert config.resolve_data_dir()[1] == "~/.config/sec/path"
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(proj))
     assert config.resolve_data_dir()[1] == "CLAUDE_PROJECT_DIR"
@@ -50,13 +51,54 @@ def test_rule_order(tmp_path, monkeypatch):
     assert config.resolve_data_dir() == (env.resolve(), "SEC_DATA_DIR")
 
 
-def test_skips_candidate_without_sec_toml(tmp_path, monkeypatch):
+def test_claude_project_dir_without_sec_toml_still_falls_through(tmp_path, monkeypatch):
     empty = tmp_path / "empty"
     empty.mkdir()
     good = make_dir(tmp_path)
-    monkeypatch.setenv("SEC_DATA_DIR", str(empty))
+    monkeypatch.delenv("SEC_DATA_DIR")
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(empty))
+    pointer = Path.home() / ".config" / "sec" / "path"
+    pointer.parent.mkdir(parents=True)
+    pointer.write_text(str(good) + "\n")
+    assert config.resolve_data_dir() == (good.resolve(), "~/.config/sec/path")
+
+
+@pytest.mark.parametrize("kind", ["missing", "no-toml"])
+def test_wrong_sec_data_dir_never_falls_through(tmp_path, monkeypatch, kind):
+    """A set SEC_DATA_DIR that is not a data folder is an error even with a valid pointer and project dir."""
+    good = make_dir(tmp_path)
+    pointer = Path.home() / ".config" / "sec" / "path"
+    pointer.parent.mkdir(parents=True)
+    pointer.write_text(str(good) + "\n")
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(good))
-    assert config.resolve_data_dir() == (good.resolve(), "CLAUDE_PROJECT_DIR")
+    wrong = tmp_path / "wrong"
+    if kind == "no-toml":
+        wrong.mkdir()
+    monkeypatch.setenv("SEC_DATA_DIR", str(wrong))
+    with pytest.raises(SecError) as e:
+        config.resolve_data_dir()
+    assert e.value.code == "data-dir-not-found"
+    assert e.value.details == {"source": "SEC_DATA_DIR", "tried": str(wrong)}
+
+
+def test_empty_sec_data_dir_counts_as_unset(tmp_path, monkeypatch):
+    good = make_dir(tmp_path)
+    pointer = Path.home() / ".config" / "sec" / "path"
+    pointer.parent.mkdir(parents=True)
+    pointer.write_text(str(good) + "\n")
+    monkeypatch.setenv("SEC_DATA_DIR", "")
+    assert config.resolve_data_dir() == (good.resolve(), "~/.config/sec/path")
+
+
+def test_conftest_default_isolation_raises_instead_of_falling_through(tmp_path):
+    """conftest points SEC_DATA_DIR at a missing path: even a valid pointer must not be used."""
+    good = make_dir(tmp_path)
+    pointer = Path.home() / ".config" / "sec" / "path"
+    pointer.parent.mkdir(parents=True)
+    pointer.write_text(str(good) + "\n")
+    with pytest.raises(SecError) as e:
+        config.resolve_data_dir()
+    assert e.value.details["source"] == "SEC_DATA_DIR"
 
 
 def test_explicit_override_does_not_fall_through(tmp_path, monkeypatch):

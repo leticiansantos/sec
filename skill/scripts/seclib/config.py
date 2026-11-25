@@ -88,7 +88,9 @@ def resolve_data_dir(override: str | None = None) -> tuple[Path, str]:
 
     The first candidate that is a directory holding ``sec.toml`` wins. An
     explicit ``--data`` never falls through to the other rules: if it is
-    wrong, that is an error (fail closed, no silent switch of data folder).
+    wrong, that is an error (fail closed, no silent switch of data folder). So does a
+    set, non-empty ``SEC_DATA_DIR`` (an empty one counts as unset); ``CLAUDE_PROJECT_DIR``
+    and the pointer file still fall through.
     """
     tried: list[str] = []
     for source, raw in _candidates(override):
@@ -102,6 +104,12 @@ def resolve_data_dir(override: str | None = None) -> tuple[Path, str]:
                     source=source,
                 )
             return path.resolve(), source
+        if source == "SEC_DATA_DIR":  # set on purpose: never fall through to another folder
+            raise SecError(
+                "data-dir-not-found",
+                f"SEC_DATA_DIR does not point to a folder with {CONFIG_NAME}",
+                source=source, tried=raw,
+            )
     raise SecError(
         "data-dir-not-found",
         f"no data folder with {CONFIG_NAME} found",
