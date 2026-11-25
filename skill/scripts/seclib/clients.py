@@ -170,6 +170,11 @@ def _ensure_section(conn: sqlite3.Connection, slug: str, kind: str) -> None:
     conn.execute(
         "INSERT INTO client_sections(client, pos, kind, title, intro, columns) VALUES(?,?,?,?,?,?)",
         (slug, pos, kind, title, "", db.canonical_json(list(columns)) if columns else None))
+    head = conn.execute("SELECT name, aliases, title FROM clients WHERE slug=?", (slug,)).fetchone()
+    if head and head[2] is None:  # a name-only client gets its heading and Aliases line on first write
+        aliases = json.loads(head[1])
+        conn.execute("UPDATE clients SET title=?, preamble=? WHERE slug=?",
+                     (head[0], "Aliases: " + (", ".join(aliases) if aliases else "—"), slug))
 
 
 def _next_id(conn: sqlite3.Connection, table: str) -> int:
@@ -264,7 +269,7 @@ def _client_json(conn: sqlite3.Connection, row: dict) -> dict:
     pending = [i.to_json() for i in P.fetch_items(conn)
                if not i.struck and not i.done and _fold(i.account) in keys]
     return {
-        "client": {**_info(row), "exists": row["title"] is not None},
+        "client": {**_info(row), "exists": True},
         "pending": pending,
         "log_head": [f"- {e['date']}: {e['text']}" for e in log[:5]],
         "aliases": row["aliases"],

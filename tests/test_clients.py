@@ -355,13 +355,13 @@ def test_normalize_md():
     assert clients.normalize_md("") == clients.normalize_md("\n\n") == ""
 
 
-def test_index_row_without_file_reads_as_not_existing(cli, folder):
+def test_name_only_client_resolves_with_exists_true(cli, folder):
     c = db.connect(folder, write=True)
     c.execute("INSERT INTO clients(slug, name) VALUES('stub', 'Stub Co')")
     c.close()
     db.sync(folder)
     got = out(cli("client", "stub co"))
-    assert got["client"]["exists"] is False and got["sections"] == []
+    assert got["client"]["exists"] is True and got["sections"] == []
     assert out(cli("client", "stub co", "--md"))["markdown"] == "# Stub Co\n"
 
 
@@ -437,3 +437,21 @@ def test_text_section_named_like_a_kind_is_never_duplicated(folder, cli):
     assert sql(folder) == before
     # a client with a real section of that kind is unaffected
     cli("client-log", "Globex", "--summary", "s", "--source", "chat")
+
+
+def test_writes_on_a_name_only_client_add_the_default_section_and_heading(folder, cli):
+    with db.write(folder) as c:
+        c.execute("INSERT INTO clients(slug, name) VALUES('stub', 'Stub Co')")
+    got = out(cli("client-log", "Stub Co", "--summary", "first contact", "--source", "chat", "--date", "2026-11-20"))
+    assert got["entry"]["text"].startswith("first contact")
+    md = out(cli("client", "stub", "--md"))["markdown"]
+    assert md.startswith("# Stub Co\n\nAliases: —\n") and "## Log" in md and "2026-11-20: first contact" in md
+    assert [s["kind"] for s in out(cli("client", "stub"))["sections"]] == ["log"]
+    cli("client-person", "Stub Co", "--name", "Ana Exemplo")
+    assert [s["kind"] for s in out(cli("client", "stub"))["sections"]] == ["log", "people"]
+
+
+def test_client_new_on_a_name_only_client_is_client_exists(folder, cli):
+    with db.write(folder) as c:
+        c.execute("INSERT INTO clients(slug, name) VALUES('stub', 'Stub Co')")
+    assert err(cli("client-new", "Stub Co", ok=False))["error"] == "client-exists"
