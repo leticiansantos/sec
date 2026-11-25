@@ -1,7 +1,7 @@
 """Helpers behind ``install.sh``: scaffold the data folder and self-test it.
 
-``scaffold`` creates the files a new data folder needs, only if missing, and
-never overwrites anything. ``selftest`` runs a synthetic capture, list,
+``scaffold`` creates ``sec.db`` and ``sec.sql`` (empty schema plus state rows),
+only if missing, and never overwrites anything. ``selftest`` runs a synthetic capture, list,
 done and undo cycle on a throw-away branch of the data repo (A8 step 7b)
 and leaves the repo exactly as it found it.
 """
@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 from datetime import datetime
@@ -18,54 +17,25 @@ from typing import Any
 
 from . import EXIT_FINDINGS, SecError, config, emit
 
-TEMPLATES = config.REPO_DIR / "templates"
 SEC_PY = config.REPO_DIR / "skill" / "scripts" / "sec.py"
 
 
 # ----------------------------------------------------------------- scaffold
 
-def render_pending(cfg: dict[str, Any]) -> str:
-    """``pendencias.md`` from the template, with section titles from the config."""
-    from . import pending  # noqa: PLC0415
-
-    sections = pending.Sections.from_config(cfg)
-    out: list[str] = []
-    for line in (TEMPLATES / "pendencias.md").read_text(encoding="utf-8").splitlines():
-        if line.startswith("## Minhas"):
-            out.append(f"## {sections.title(pending.USER)}")
-        elif line.startswith("## Do <partner"):
-            blocks = [f"## {sections.title(key)}\n" for key, _ in sections.partners]
-            out.extend("\n".join(blocks).splitlines())
-        elif line.startswith("## Concluídas"):
-            out.append("## Concluídas" if cfg["user"]["language"] == "pt-BR" else "## Done")
-        else:
-            out.append(line)
-    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)) + "\n"
-
-
 def scaffold(data_dir: Path, cfg: dict[str, Any]) -> list[str]:
-    """Create the missing starter files; return the relative paths created."""
-    from . import state  # noqa: PLC0415
+    """Create the empty ``sec.db`` and ``sec.sql`` with the state rows; return the paths created.
 
-    created: list[str] = []
-    paths = cfg["paths"]
-    pend = data_dir / paths["pending"]
-    if not pend.exists():
-        pend.parent.mkdir(parents=True, exist_ok=True)
-        pend.write_text(render_pending(cfg), encoding="utf-8")
-        created.append(paths["pending"])
-    acc = data_dir / paths["accounts"]
-    if not acc.exists():
-        acc.parent.mkdir(parents=True, exist_ok=True)
-        acc.write_text((TEMPLATES / "accounts.md").read_text(encoding="utf-8"), encoding="utf-8")
-        created.append(paths["accounts"])
-    state_dir = data_dir / paths["state"]
-    if not state.state_path(state_dir).exists():
-        data = state.default_state(cfg)
-        data["installed_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
-        state.save_state(state_dir, data)
-        created.append(f"{paths['state']}/{state.STATE_FILE}")
-    return created
+    Never overwrites: when either file already exists nothing is created.
+    """
+    from . import db, state  # noqa: PLC0415
+
+    if not db.init(data_dir):
+        return []
+    data = state.default_state(cfg)
+    data["installed_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    with db.write(data_dir) as conn:
+        state.save_state(conn, data)
+    return [db.SQL_NAME]
 
 
 # ----------------------------------------------------------------- selftest
@@ -86,6 +56,8 @@ def selftest(data_dir: Path) -> dict[str, Any]:
     """Capture, list, done, undo on a temporary branch; the repo ends untouched."""
     if _git(data_dir, "status", "--porcelain").stdout.strip():
         return {"ok": True, "skipped": "the data repo has uncommitted changes"}
+    if _sec(data_dir, "db", "status").get("status") != "clean":
+        return {"ok": True, "skipped": "sec.db and sec.sql are not in sync"}
     head = _git(data_dir, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
     if _git(data_dir, "rev-parse", "--verify", "HEAD").returncode != 0 or head in ("", "HEAD"):
         return {"ok": True, "skipped": "the data repo has no commit or a detached HEAD"}
@@ -119,6 +91,9 @@ def selftest(data_dir: Path) -> dict[str, Any]:
         _git(data_dir, "clean", "-q", "-fd")
         _git(data_dir, "switch", "-q", head)
         _git(data_dir, "branch", "-q", "-D", branch)
+        # sec.sql is back to the original branch; make sec.db match it
+        subprocess.run([sys.executable, str(SEC_PY), "--data", str(data_dir), "db", "rebuild", "--force"],
+                       capture_output=True, text=True)
     back = _git(data_dir, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == head
     clean = back and not _git(data_dir, "status", "--porcelain").stdout.strip()
     if not back:
@@ -149,4 +124,4 @@ def register(subparsers) -> None:
     p.set_defaults(func=_cmd_selftest)
 
 
-__all__ = ["scaffold", "selftest", "render_pending", "SecError"]
+__all__ = ["scaffold", "selftest", "SecError"]

@@ -49,16 +49,20 @@ def fixtures_dir() -> Path:
 
 @pytest.fixture
 def data_dir(tmp_path) -> Path:
-    """A writable copy of the synthetic data folder ``tests/fixtures/data``.
+    """A writable copy of the synthetic v2 data folder ``tests/fixtures/data`` (sec.toml + sec.sql).
 
-    Falls back to an empty folder until T3 adds the fixture.
+    ``sec.db`` is built from ``sec.sql`` on first use (CONTRACTS §4.3).
     """
     target = tmp_path / "data"
-    source = FIXTURES / "data"
-    if source.is_dir():
-        shutil.copytree(source, target)
-    else:
-        target.mkdir()
+    shutil.copytree(FIXTURES / "data", target)
+    return target
+
+
+@pytest.fixture
+def md_data_dir(tmp_path) -> Path:
+    """A writable copy of the v1 (schema 1, Markdown) folder ``tests/fixtures/md-v1``."""
+    target = tmp_path / "md-data"
+    shutil.copytree(FIXTURES / "md-v1", target)
     return target
 
 

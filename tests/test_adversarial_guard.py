@@ -36,7 +36,7 @@ def test_baseline_self_dm_history_allowed(env):
 
 def test_baseline_allowed_from_subfolder_with_project_dir(tmp_path):
     data = make_data_dir(tmp_path)
-    sub = data / "knowledge"
+    sub = data / "state"
     cp = guard(slack_call("conversations.history", {"channel": SELF_DM}),
                {"CLAUDE_PROJECT_DIR": str(data)}, cwd=sub)
     assert is_allowed(cp), out(cp)
@@ -198,7 +198,7 @@ def test_empty_data_dir_denies(tmp_path):
     'schema = 1\n[slack]\nself_dm_channel = ""\n',
     'schema = 1\n[slack]\nself_dm_channel = 5\n',
     'schema = 1\n[slack]\nself_dm_channel = "not-a-dm"\n',
-    SEC_TOML.replace("schema = 1", "schema = 99"),
+    SEC_TOML.replace("schema = 2", "schema = 99"),
 ])
 def test_bad_config_denies_everything(tmp_path, toml):
     data = make_data_dir(tmp_path, toml=toml)
