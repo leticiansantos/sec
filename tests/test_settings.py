@@ -63,6 +63,7 @@ def test_template_denies_editing_its_own_lock():
     edits = [d for d in load(TEMPLATE)["permissions"]["deny"] if d.startswith("Edit(")]
     assert sorted(edits) == sorted([
         "Edit(/{{DATA_DIR}}/.claude/**)", "Edit(/{{DATA_DIR}}/sec.toml)",
+        "Edit(/{{DATA_DIR}}/sec.sql)", "Edit(/{{DATA_DIR}}/sec.db)",
         "Edit(/{{REPO_DIR}}/**)", "Edit(~/.config/sec/**)"])
     assert not [d for d in load(TEMPLATE)["permissions"]["deny"] if d.startswith("Write(")]
 

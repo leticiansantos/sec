@@ -1,24 +1,22 @@
-"""Pending items (pendencias.md): byte-stable parse, edit and render.
+"""Pending items on table ``items`` (CONTRACTS v2 §3.2).
 
-Line format (generic):
+The v1 one-line form is still how an item is shown (``Item.format``) and how
+the migration reads ``pendencias.md`` (``parse_item_line``)::
   - [ |x] #<id> <YYYY-MM-DD> (<origin>) | <account[ › project]> | <what> | <context>
       [ | feito YYYY-MM-DD][ | par #<id>][ | fonte <ref>]
 The owner of an item is the section it lives in (the user, or one partner).
-A whole line wrapped in ``~~...~~`` is a struck item. Lines that are not
-items are kept verbatim, so parse -> render is the identity.
-Stdlib only.
+A whole line wrapped in ``~~...~~`` is a struck item. Stdlib only.
 """
 from __future__ import annotations
 
-import os
+import contextlib
 import re
-import tempfile
-from dataclasses import asdict, dataclass, field
+import sqlite3
+from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import EXIT_FINDINGS, EXIT_OK, SecError, emit, load_context
+from . import EXIT_FINDINGS, EXIT_OK, SecError, db, emit, load_context
 
 USER = "user"
 _HEAD = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
@@ -91,8 +89,9 @@ class Item:
     source: str | None = None
     subsection: str | None = None
     struck: bool = False
-    line: int = -1            # 0-based index in Doc.lines
-    raw: str | None = None    # original text; rendered as-is until the item is modified
+    archived: bool = False    # was under "## Concluídas" in the v1 file
+    line: int = -1            # 0-based line in the v1 md file (migration only, never stored)
+    raw: str | None = None    # original md text of the line (migration only)
 
     def format(self) -> str:
         acct = f"{self.account} › {self.project}" if self.project else self.account
@@ -112,10 +111,10 @@ class Item:
                 "account": self.account, "project": self.project, "what": self.what,
                 "context": self.context, "done_date": self.done_date, "pair": self.pair,
                 "source": self.source, "owner": self.owner, "subsection": self.subsection,
-                "line": self.line + 1}
+                "line": None}
 
 
-def _parse_item(text: str):
+def parse_item_line(text: str):
     """Return Item, 'broken', or None (not an item line)."""
     struck = text.startswith("~~") and text.endswith("~~") and len(text) > 4
     body = text[2:-2] if struck else text
@@ -155,243 +154,146 @@ def _validate_fields(**fields):
             raise SecError("invalid-field", f"field '{name}' contains a control character or ' | '")
 
 
-class Doc:
-    def __init__(self, lines, items, broken, sections):
-        self.lines = lines        # list[str] with line endings; items' lines are placeholders
-        self.items = items        # list[Item] in file order
-        self.broken = broken      # list[(line_no 1-based, text)]
-        self.sections = sections
-        self._ends = next((l[len(l.rstrip("\r\n")):] for l in lines if l.endswith("\n")), "\n")
+# ---------------------------------------------------------------- rows <-> Item
+_COLS = ("id, owner, done, struck, archived, date, origin, account, project, what, context, "
+         "done_date, pair, source, subsection")
 
-    # ---- parse / render
-    @classmethod
-    def parse(cls, text: str, sections: Sections) -> "Doc":
-        lines = text.splitlines(keepends=True)
-        items, broken, owner, sub = [], [], None, None
-        for n, line in enumerate(lines):
-            body = line.rstrip("\r\n")
-            h = _HEAD.match(body)
-            if h:
-                if len(h.group(1)) <= 2:
-                    owner, sub = sections.owner_of(h.group(2)), None
-                elif len(h.group(1)) == 3:
-                    sub = h.group(2)
-                continue
-            it = _parse_item(body)
-            if it == "broken":
-                broken.append((n + 1, body))
-            elif it is not None:
-                it.owner, it.subsection, it.line, it.raw = owner, sub, n, body
-                items.append(it)
-        return cls(lines, items, broken, sections)
 
-    def render(self) -> str:
-        out = list(self.lines)
-        for it in self.items:
-            if it.line >= 0:
-                old = out[it.line]
-                end = old[len(old.rstrip("\r\n")):]
-                out[it.line] = (it.raw if it.raw is not None else it.format()) + end
-        return "".join(out)
+def _item(row) -> Item:
+    (id_, owner, done, struck, archived, date, origin, account, project, what, context,
+     done_date, pair, source, subsection) = row
+    return Item(id_, bool(done), date, origin, account, what, context, project=project,
+                owner=owner, done_date=done_date, pair=pair, source=source,
+                subsection=subsection, struck=bool(struck), archived=bool(archived))
 
-    def _touch(self, item: Item):
-        item.raw = None
 
-    # ---- queries
-    def get(self, id_: int) -> Item:
-        for it in self.items:
-            if it.id == id_:
-                return it
+def fetch_items(conn: sqlite3.Connection) -> list[Item]:
+    """Every item, by id ascending."""
+    return [_item(r) for r in conn.execute(f"SELECT {_COLS} FROM items ORDER BY id")]  # noqa: S608
+
+
+def get_item(conn: sqlite3.Connection, id_: int) -> Item:
+    row = conn.execute(f"SELECT {_COLS} FROM items WHERE id = ?", (id_,)).fetchone()  # noqa: S608
+    if row is None:
         raise PendingError(f"item #{id_} not found")
-
-    def next_id(self) -> int:
-        return max((i.id for i in self.items), default=0) + 1
-
-    def list(self, owner=None, state="open"):
-        """state: open | done | struck | all. Struck items only appear in struck/all."""
-        def keep(i):
-            if owner is not None and i.owner != owner:
-                return False
-            if state == "all":
-                return True
-            if state == "struck":
-                return i.struck
-            if i.struck:
-                return False
-            return i.done == (state == "done")
-        return [i for i in self.items if keep(i)]
-
-    def counts(self):
-        live = [i for i in self.items if not i.struck]
-        return {"open": sum(1 for i in live if i.owner == USER and not i.done),
-                "partner_open": {k: sum(1 for i in live if i.owner == k and not i.done)
-                                 for k, _ in self.sections.partners},
-                "done": sum(1 for i in live if i.done),
-                "struck": sum(1 for i in self.items if i.struck)}
-
-    def check(self):
-        """Problems as strings; empty list means the file is sound."""
-        probs = [f"line {n}: malformed item: {t[:60]}" for n, t in self.broken]
-        seen = {}
-        for it in self.items:
-            if it.id in seen:
-                probs.append(f"line {it.line + 1}: duplicate id #{it.id}")
-            seen[it.id] = it
-            if it.owner is None:
-                probs.append(f"line {it.line + 1}: #{it.id} is outside any known section")
-            if it.done and not it.done_date and not it.struck:
-                probs.append(f"line {it.line + 1}: #{it.id} is done without a 'feito' date")
-            if not it.done and it.done_date:
-                probs.append(f"line {it.line + 1}: #{it.id} is open but has a 'feito' date")
-        for it in self.items:
-            if it.pair is not None:
-                other = seen.get(it.pair)
-                if other is None:
-                    probs.append(f"#{it.id}: pair #{it.pair} does not exist")
-                elif other.pair != it.id:
-                    probs.append(f"#{it.id}: pair #{it.pair} is not linked back")
-        return probs
-
-    # ---- edits (each changes exactly one line, except add which inserts one)
-    def done(self, id_: int, date: str):
-        it = self.get(id_)
-        if it.done:
-            raise PendingError(f"#{id_} is already done")
-        it.done, it.done_date = True, date
-        self._touch(it)
-        return it
-
-    def reopen(self, id_: int):
-        it = self.get(id_)
-        if not it.done:
-            raise PendingError(f"#{id_} is not done")
-        it.done, it.done_date = False, None
-        self._touch(it)
-        return it
-
-    def edit(self, id_: int, **changes):
-        allowed = {"account", "project", "what", "context", "origin", "source", "pair"}
-        _validate_fields(**changes)
-        bad = set(changes) - allowed
-        if bad:
-            raise PendingError(f"cannot edit: {', '.join(sorted(bad))}")
-        it = self.get(id_)
-        for k, v in changes.items():
-            setattr(it, k, v)
-        self._touch(it)
-        return it
-
-    def _title_for(self, owner):
-        # the heading actually used in the file (either language), else the configured one
-        for lang in _TITLES:
-            alt = Sections(self.sections.user_name, self.sections.partners, lang)
-            try:
-                title = alt.title(owner)
-            except KeyError:
-                raise PendingError(f"unknown owner '{owner}'") from None
-            if any(h.group(2) == title for h in
-                   (_HEAD.match(l.rstrip("\r\n")) for l in self.lines) if h and len(h.group(1)) <= 2):
-                return title
-        return self.sections.title(owner)
-
-    def _section_range(self, owner):
-        start = level = None
-        for n, line in enumerate(self.lines):
-            h = _HEAD.match(line.rstrip("\r\n"))
-            if not h:
-                continue
-            if start is None:
-                if len(h.group(1)) <= 2 and h.group(2) == self._title_for(owner):
-                    start, level = n, len(h.group(1))
-            elif len(h.group(1)) <= level:
-                return start, n
-        if start is None:
-            raise PendingError(f"no section for owner '{owner}'")
-        return start, len(self.lines)
-
-    def add(self, owner, date, origin, account, what, context="", project=None, source=None,
-            pair=None):
-        """Insert a new open item at the end of the owner's section (or of its
-        ``### <account>`` subsection when there is one). Returns the Item."""
-        _validate_fields(origin=origin, account=account, what=what, context=context,
-                         project=project, source=source)
-        start, end = self._section_range(owner)
-        at = sub_name = None
-        for n in range(start + 1, end):
-            h = _HEAD.match(self.lines[n].rstrip("\r\n"))
-            if h and len(h.group(1)) >= 3 and h.group(2) == account:
-                sub_name = account
-                end_sub = end
-                for m in range(n + 1, end):
-                    if _HEAD.match(self.lines[m].rstrip("\r\n")):
-                        end_sub = m
-                        break
-                at = end_sub
-                break
-        if at is None:
-            at = end
-        # after the last item line before ``at`` in this region; else right after the heading
-        last = max((i.line for i in self.items if start < i.line < at), default=None)
-        if last is not None:
-            at = last + 1
-        else:
-            while at > start + 1 and not self.lines[at - 1].strip():
-                at -= 1
-        it = Item(self.next_id(), False, date, origin, account, what, context, project=project,
-                  owner=owner, pair=pair, source=source, subsection=sub_name)
-        # make sure the previous line ends with a newline before inserting after it
-        if at > 0 and not self.lines[at - 1].endswith("\n"):
-            self.lines[at - 1] += self._ends
-        self.lines.insert(at, it.format() + self._ends)
-        for other in self.items:
-            if other.line >= at:
-                other.line += 1
-        it.line = at
-        self.items.append(it)
-        self.items.sort(key=lambda i: i.line)
-        return it
+    return _item(row)
 
 
-# ---------------------------------------------------------------- module API + CLI
-def parse(text: str, cfg: dict) -> Doc:
-    return Doc.parse(text, Sections.from_config(cfg))
+def next_id(conn: sqlite3.Connection) -> int:
+    return (conn.execute("SELECT max(id) FROM items").fetchone()[0] or 0) + 1
 
 
-def render(doc: Doc) -> str:
-    return doc.render()
+def select(items: list[Item], owner=None, state="open", account=None) -> list[Item]:
+    """state: open | done | struck | all. Struck items only appear in struck/all."""
+    def keep(i: Item) -> bool:
+        if owner is not None and i.owner != owner:
+            return False
+        if account is not None and i.account.casefold() != account.casefold():
+            return False
+        if state == "all":
+            return True
+        if state == "struck":
+            return i.struck
+        if i.struck:
+            return False
+        return i.done == (state == "done")
+    return [i for i in items if keep(i)]
 
 
-def _require_current_schema(cfg):
-    try:
-        from .upgrade import TOOL_SCHEMA  # noqa: PLC0415  (T16)
-    except ImportError:
-        TOOL_SCHEMA = 1
-    if cfg.get("schema", TOOL_SCHEMA) < TOOL_SCHEMA:
-        raise SecError("upgrade-required", "data format is older than the tool; run install.sh --update")
+def list_items(conn: sqlite3.Connection, owner=None, state="open", account=None) -> list[dict]:
+    """Item JSON objects (``line`` is null), by id ascending."""
+    return [i.to_json() for i in select(fetch_items(conn), owner, state, account)]
 
 
-def _load(args, write=False):
-    ctx = load_context(args.data)
-    if write:
-        _require_current_schema(ctx.config)
-    path = ctx.path("pending")
-    text = read_exact(path) if path.exists() else ""
-    return ctx, path, parse(text, ctx.config)
+def counts(items: list[Item], partners) -> dict:
+    live = [i for i in items if not i.struck]
+    return {"open": sum(1 for i in live if i.owner == USER and not i.done),
+            "partner_open": {k: sum(1 for i in live if i.owner == k and not i.done)
+                             for k, _ in partners},
+            "done": sum(1 for i in live if i.done),
+            "struck": sum(1 for i in items if i.struck)}
 
 
-def _save(path: Path, doc: Doc):
-    """Atomic write: temp file in the same dir, then os.replace."""
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".pending-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
-            fh.write(doc.render())
-        os.replace(tmp, path)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise
+def check_items(items: list[Item], owners: set[str]) -> list[str]:
+    """Problems as strings (``#id: ...``); empty means the items are sound."""
+    probs: list[str] = []
+    by_id = {i.id: i for i in items}
+    for it in items:
+        if it.owner not in owners:
+            probs.append(f"#{it.id}: owner '{it.owner}' is not the user or a configured partner")
+        if it.done and not it.done_date and not it.struck:
+            probs.append(f"#{it.id}: is done without a 'feito' date")
+        if not it.done and it.done_date:
+            probs.append(f"#{it.id}: is open but has a 'feito' date")
+        if it.done_date and not _DATE.match(it.done_date):
+            probs.append(f"#{it.id}: bad 'feito' date {it.done_date!r}")
+        if not _DATE.match(it.date):
+            probs.append(f"#{it.id}: bad date {it.date!r}")
+        if it.pair is not None:
+            other = by_id.get(it.pair)
+            if other is None:
+                probs.append(f"#{it.id}: pair #{it.pair} does not exist")
+            elif other.pair != it.id:
+                probs.append(f"#{it.id}: pair #{it.pair} is not linked back")
+    return probs
 
 
+# ---------------------------------------------------------------- edits (inside db.write)
+def add_item(conn: sqlite3.Connection, owner, date, origin, account, what, context="",
+             project=None, source=None, pair=None) -> Item:
+    """Insert an open item; ``subsection`` = account when this owner already groups by it."""
+    _validate_fields(origin=origin, account=account, what=what, context=context,
+                     project=project, source=source)
+    sub = account if conn.execute(
+        "SELECT 1 FROM items WHERE owner = ? AND subsection = ? LIMIT 1", (owner, account)
+    ).fetchone() else None
+    id_ = next_id(conn)
+    conn.execute(
+        "INSERT INTO items(id, owner, date, origin, account, project, what, context, pair, "
+        "source, subsection) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (id_, owner, date, origin, account, project or None, what, context or NO_CONTEXT, pair,
+         source or None, sub))
+    if pair is not None:  # keep the pair linked both ways
+        conn.execute("UPDATE items SET pair = ? WHERE id = ? AND pair IS NULL", (id_, pair))
+    return get_item(conn, id_)
+
+
+def done_item(conn: sqlite3.Connection, id_: int, date: str) -> Item:
+    it = get_item(conn, id_)
+    if it.done:
+        raise PendingError(f"#{id_} is already done")
+    conn.execute("UPDATE items SET done = 1, done_date = ? WHERE id = ?", (date, id_))
+    return get_item(conn, id_)
+
+
+def reopen_item(conn: sqlite3.Connection, id_: int) -> Item:
+    it = get_item(conn, id_)
+    if not it.done:
+        raise PendingError(f"#{id_} is not done")
+    conn.execute("UPDATE items SET done = 0, done_date = NULL WHERE id = ?", (id_,))
+    return get_item(conn, id_)
+
+
+_EDITABLE = ("account", "project", "what", "context", "origin", "source", "pair")
+
+
+def edit_item(conn: sqlite3.Connection, id_: int, **changes) -> Item:
+    bad = set(changes) - set(_EDITABLE)
+    if bad:
+        raise PendingError(f"cannot edit: {', '.join(sorted(bad))}")
+    _validate_fields(**changes)
+    get_item(conn, id_)
+    for k in ("project", "source"):
+        if k in changes and not changes[k]:
+            changes[k] = None
+    if "context" in changes and not changes["context"]:
+        changes["context"] = NO_CONTEXT
+    sets = ", ".join(f"{k} = ?" for k in changes)
+    conn.execute(f"UPDATE items SET {sets} WHERE id = ?", (*changes.values(), id_))  # noqa: S608
+    return get_item(conn, id_)
+
+
+# ---------------------------------------------------------------- CLI
 def _today(cfg):
     return datetime.now(ZoneInfo(cfg["user"]["timezone"])).date().isoformat()
 
@@ -409,98 +311,105 @@ def _date(value):
     return value
 
 
+def _read(args):
+    ctx = load_context(args.data)
+    return ctx, contextlib.closing(db.connect(ctx.data_dir))
+
+
 def _cmd_next_id(args):
-    emit({"id": _load(args)[2].next_id()})
+    _, conn = _read(args)
+    with conn as c:
+        emit({"id": next_id(c)})
     return EXIT_OK
 
 
 def _cmd_add(args):
-    ctx, path, doc = _load(args, write=True)
+    ctx = load_context(args.data)
     owners = [USER, *(p["key"] for p in ctx.config.get("partners", []))]
     if args.owner not in owners:
         raise SecError("unknown-owner", f"owner must be one of {owners}")
-    if args.pair is not None and not any(i.id == args.pair for i in doc.items):
-        raise SecError("pending-error", f"pair #{args.pair} not found")
     date = _date(args.date) if args.date else _today(ctx.config)
-    item = _wrap(lambda: doc.add(args.owner, date, args.origin, args.account, args.what,
-                                 args.context or NO_CONTEXT, args.project, args.source, args.pair))
-    if args.pair is not None:  # keep the pair linked both ways
-        other = doc.get(args.pair)
-        if other.pair is None:
-            other.pair = item.id
-            other.raw = None
-    _save(path, doc)
+    with db.write(ctx.data_dir) as conn:
+        if args.pair is not None:
+            _wrap(lambda: get_item(conn, args.pair))
+        item = _wrap(lambda: add_item(conn, args.owner, date, args.origin, args.account,
+                                      args.what, args.context or NO_CONTEXT, args.project,
+                                      args.source, args.pair))
     emit({"item": item.to_json()})
     return EXIT_OK
 
 
 def _cmd_done(args):
-    ctx, path, doc = _load(args, write=True)
-    item = _wrap(lambda: doc.done(args.id, _date(args.date) if args.date else _today(ctx.config)))
-    _save(path, doc)
+    ctx = load_context(args.data)
+    date = _date(args.date) if args.date else _today(ctx.config)
+    with db.write(ctx.data_dir) as conn:
+        item = _wrap(lambda: done_item(conn, args.id, date))
     emit({"item": item.to_json()})
     return EXIT_OK
 
 
 def _cmd_reopen(args):
-    _, path, doc = _load(args, write=True)
-    item = _wrap(lambda: doc.reopen(args.id))
-    _save(path, doc)
+    ctx = load_context(args.data)
+    with db.write(ctx.data_dir) as conn:
+        item = _wrap(lambda: reopen_item(conn, args.id))
     emit({"item": item.to_json()})
     return EXIT_OK
 
 
 def _cmd_edit(args):
-    _, path, doc = _load(args, write=True)
-    changes = {k: getattr(args, k) for k in ("account", "project", "what", "context", "origin",
-                                              "source", "pair") if getattr(args, k) is not None}
+    ctx = load_context(args.data)
+    changes = {k: getattr(args, k) for k in _EDITABLE if getattr(args, k) is not None}
     if not changes:
         raise SecError("pending-error", "nothing to edit")
-    before = _wrap(lambda: doc.get(args.id)).to_json()
-    item = _wrap(lambda: doc.edit(args.id, **changes))
-    _save(path, doc)
+    with db.write(ctx.data_dir) as conn:
+        before = _wrap(lambda: get_item(conn, args.id)).to_json()
+        item = _wrap(lambda: edit_item(conn, args.id, **changes))
     emit({"item": item.to_json(), "before": before})
     return EXIT_OK
 
 
 def _cmd_list(args):
-    ctx, _, doc = _load(args)
+    ctx, conn = _read(args)
     state = "done" if args.done else "all" if args.all else "open"
     sections = Sections.from_config(ctx.config)
+    with conn as c:
+        items = fetch_items(c)
     out = []
     for owner in [USER, *(k for k, _ in sections.partners)]:
-        items = [i for i in doc.list(owner, state)
-                 if not args.client or i.account.casefold() == args.client.casefold()]
         if args.owner and args.owner != owner:
             continue
         out.append({"owner": owner, "title": sections.title(owner),
-                    "items": [i.to_json() for i in items]})
+                    "items": [i.to_json() for i in select(items, owner, state, args.client)]})
     emit({"sections": out})
     return EXIT_OK
 
 
 def _cmd_counts(args):
-    emit(_load(args)[2].counts())
+    ctx, conn = _read(args)
+    with conn as c:
+        emit(counts(fetch_items(c), Sections.from_config(ctx.config).partners))
     return EXIT_OK
 
 
 def _cmd_check(args):
-    _, _, doc = _load(args)
-    problems = doc.check()
-    rows = []
-    for p in problems:
-        m = re.match(r"line (\d+): (.*)", p)
-        rows.append({"line": int(m.group(1)), "problem": m.group(2)} if m
-                    else {"line": None, "problem": p})
+    ctx, conn = _read(args)
+    owners = {USER, *(p["key"] for p in ctx.config.get("partners", []))}
+    with conn as c:
+        problems = check_items(fetch_items(c), owners)
+        integrity = [r[0] for r in c.execute("PRAGMA integrity_check")]
+        if integrity != ["ok"]:
+            problems += [f"integrity_check: {m}" for m in integrity]
+    if db.status(ctx.data_dir)["status"] == "conflict":
+        problems.append(f"{db.DB_NAME} and {db.SQL_NAME} were both changed since the last sync")
+    rows = [{"line": None, "problem": p} for p in problems]
     emit({"ok": not rows, "problems": rows})
     return EXIT_OK if not rows else EXIT_FINDINGS
 
 
 def activity_since(ctx, since: str):
     """(done, opened) as Item JSON: done on/after ``since``; created on/after ``since``."""
-    path = ctx.path("pending")
-    doc = parse(read_exact(path) if path.exists() else "", ctx.config)
-    live = [i for i in doc.items if not i.struck]
+    with contextlib.closing(db.connect(ctx.data_dir)) as conn:
+        live = [i for i in fetch_items(conn) if not i.struck]
     return ([i.to_json() for i in live if i.done_date and i.done_date >= since],
             [i.to_json() for i in live if i.date >= since])
 
@@ -540,4 +449,4 @@ def register(subparsers) -> None:
     g.add_argument("--all", action="store_true")
     p.set_defaults(func=_cmd_list)
     subparsers.add_parser("counts", help="open/done counts").set_defaults(func=_cmd_counts)
-    subparsers.add_parser("check", help="validate pendencias.md").set_defaults(func=_cmd_check)
+    subparsers.add_parser("check", help="validate the items").set_defaults(func=_cmd_check)

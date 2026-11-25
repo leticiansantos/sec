@@ -5,3 +5,7 @@ state/tmp/
 .DS_Store
 .venv/
 .team/
+sec.db
+sec.db-journal
+sec.db-wal
+sec.db-shm
