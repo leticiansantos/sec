@@ -85,12 +85,11 @@ CREATE TABLE _sync (                                  -- never dumped
 );
 INSERT INTO meta VALUES('accounts.preamble','# Accounts
 
-Index of customer accounts. One row per account; the file lives in the clients folder.
-
-');
+Index of customer accounts. One row per account; the file lives in the clients folder.');
 INSERT INTO meta VALUES('pending.preamble','# Pendências
 
 Arquivo sintético de teste.
+
 ');
 INSERT INTO items VALUES(1,'user',0,0,0,'2026-11-10','A','Acme','Data platform','Send the demo to Fulano','2026-11-30',NULL,NULL,NULL,'Acme');
 INSERT INTO items VALUES(2,'user',0,0,0,'2026-11-12','D','Acme',NULL,'Review the architecture draft','—',NULL,NULL,NULL,'Acme');
