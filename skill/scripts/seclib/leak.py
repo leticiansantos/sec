@@ -53,6 +53,20 @@ _EXAMPLE_HOSTS = ("example.com", "example.org")
 _SYNTHETIC = frozenset({"ana", "exemplo", "fulano", "parceiro", "acme", "globex", "cliente"})
 _SYNTHETIC_FILLER = frozenset({"de", "tal", "corp", "inc", "ltd", "sa"})
 
+SKEW_WARNING = ("sec: schema mismatch, personal rules still applied; "
+                "run install.sh --update / schema divergente, regras pessoais mantidas")
+
+_skew_warned = False
+
+
+def warn_skew() -> None:
+    """One warning line per process, however many sources are skewed."""
+    global _skew_warned
+    if not _skew_warned:
+        _skew_warned = True
+        print(SKEW_WARNING, file=sys.stderr)
+
+
 NO_DATA_WARNING = ("sec: pasta de dados não encontrada; regras pessoais não executadas / "
                    "data folder not found; personal-value rules skipped")
 
@@ -147,6 +161,19 @@ def _read_optional(path: Path) -> str | None:
                        exit_code=1, file=path.name) from exc
 
 
+def _raw_readonly(data_dir: Path) -> sqlite3.Connection:
+    """A read-only connection that ignores the schema version (the ``clients``/``kb_docs`` columns used
+    here have not changed). Prefers ``sec.db``; else loads ``sec.sql`` into memory. Never writes."""
+    from . import db  # noqa: PLC0415
+
+    path = data_dir / db.DB_NAME
+    if path.exists():
+        return sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    mem = sqlite3.connect(":memory:")
+    mem.executescript((data_dir / db.SQL_NAME).read_text(encoding="utf-8"))
+    return mem
+
+
 def _db_client_names(data_dir: Path) -> list[str] | None:
     """Client names, titles and aliases from ``sec.db`` / ``sec.sql`` (read mode, never writes).
 
@@ -159,7 +186,13 @@ def _db_client_names(data_dir: Path) -> list[str] | None:
     if not (data_dir / db.DB_NAME).exists() and not (data_dir / db.SQL_NAME).exists():
         return None
     try:
-        conn = db.connect(data_dir)
+        try:
+            conn = db.connect(data_dir)
+        except SecError as err:
+            if err.code not in ("upgrade-required", "tool-too-old"):
+                raise
+            warn_skew()
+            conn = _raw_readonly(data_dir)
         try:
             rows = conn.execute("SELECT name, title, aliases, preamble FROM clients").fetchall()
             bodies = [b for (b,) in conn.execute("SELECT body FROM kb_docs WHERE path = 'knowledge/accounts.md'")]
@@ -542,12 +575,14 @@ def load_personal(data_override: str | None = None) -> list[str]:
     from . import config  # noqa: PLC0415
 
     try:
-        ctx = config.load_context(data_override)
+        ctx, skew = config.load_context_lenient(data_override)
     except SecError as err:
         if err.code == "data-dir-not-found":
             print(NO_DATA_WARNING, file=sys.stderr)
             return []
         raise
+    if skew:
+        warn_skew()
     return personal_patterns(ctx)
 
 
