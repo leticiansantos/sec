@@ -483,3 +483,33 @@ def test_revert_conflict_message_mentions_the_kept_chore_commit(data):
     with pytest.raises(SecError) as e:
         gitops.undo(data, force=False)
     assert e.value.code == "undo-manual-edits"
+
+
+def test_commit_after_migrate_git_rm_stages_deletions_and_sec_sql(tmp_path):
+    from seclib import migrate
+    d = tmp_path / "adopt"
+    make_v2(d)
+    git(d, "init", "-q", "-b", "main")
+    git(d, "config", "user.name", "T")
+    git(d, "config", "user.email", "t@example.com")
+    (d / ".gitignore").write_text("sec.db\n")
+    (d / "knowledge" / "clients").mkdir(parents=True)
+    (d / "knowledge" / "accounts.md").write_text("# Accounts\n\n| Account | Slug | Aliases | File |\n|---|---|---|---|\n")
+    (d / "knowledge" / "people.md").write_text("# People\n")
+    (d / "sec.sql").unlink()
+    (d / "sec.db").unlink()
+    git(d, "add", "-A")
+    git(d, "commit", "-qm", "init")
+    db.init(d)
+    assert gitops.snapshot(d)[0]                          # sec.sql / sec.toml were not tracked yet
+    import tomllib
+    from seclib import config
+    cfg = config.apply_defaults(tomllib.loads((d / "sec.toml").read_text()))
+    mem, rep = migrate.import_markdown(d, cfg, today="2026-11-23")
+    migrate.copy_into(d, mem)
+    migrate.remove_sources(d, rep["sources"])
+    sha = gitops.commit(d, "sec: migração")
+    files = git(d, "show", "--name-status", "--format=", sha).split("\n")
+    assert any(l.startswith("D") and l.endswith("knowledge/accounts.md") for l in files)
+    assert any(l.startswith("D") and l.endswith("knowledge/people.md") for l in files)
+    assert git(d, "status", "--porcelain") == ""

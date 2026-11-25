@@ -104,7 +104,9 @@ def _is_local(name: str) -> bool:
 
 def _add_all(data) -> None:
     """Stage every change except the local database files (named, so git does not warn about ignores)."""
-    files = _dirty(data)
+    tracked = set(_git(data, "ls-files", "-z").stdout.split("\0"))
+    # a path that is neither on disk nor in the index is an already staged deletion: nothing to add
+    files = [f for f in _dirty(data) if (data / f).exists() or f in tracked]
     if files:
         _git(data, "add", "-A", "--", *files)
 
