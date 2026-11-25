@@ -6,7 +6,8 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skill" / "scripts"))
-from seclib import gitops  # noqa: E402
+from seclib import SecError, db, gitops  # noqa: E402
+from v2data import add_item, make_v2  # noqa: E402
 
 
 def git(d, *a, env=None):
@@ -23,9 +24,9 @@ def data(tmp_path):
     git(d, "config", "user.name", "T")
     git(d, "config", "user.email", "t@example.com")
     git(d, "config", "core.hooksPath", "/dev/null")
-    (d / "pendencias.md").write_text("# Pendencias\n")
-    (d / "sec.toml").write_text('schema = 1\n[user]\nname = "Fulano"\nslack_user = "UEXAMPLE01"\n'
-                                '[slack]\nself_dm_channel = "DEXAMPLE01"\n')
+    (d / ".gitignore").write_text("sec.db\nsec.db-journal\n")
+    (d / "notes.md").write_text("# Notes\n")
+    make_v2(d)
     git(d, "add", "-A")
     git(d, "commit", "-qm", "init")
     return d
@@ -36,7 +37,7 @@ def subjects(d):
 
 
 def test_commit_adds_prefix_and_returns_sha(data):
-    (data / "pendencias.md").write_text("# Pendencias\n- a\n")
+    (data / "notes.md").write_text("# Notes\n- a\n")
     sha = gitops.commit(data, "add item")
     assert sha and subjects(data)[0] == "sec: add item"
 
@@ -243,13 +244,164 @@ def test_cli_undo_refusal_json(data, cli):
 
 def test_cli_week_lists_commits_done_and_opened(data, cli):
     today = datetime.now().astimezone().date().isoformat()
-    (data / "pendencias.md").write_text(
-        "## Minhas (Fulano)\n"
-        f"- [x] #1 {today} (A) | Acme | Feita | — | feito {today}\n"
-        "- [ ] #2 2020-01-01 (A) | Acme | Velha | —\n")
+    with db.write(data) as conn:
+        add_item(conn, 1, done=1, date=today, done_date=today, what="Feita")
+        add_item(conn, 2, date="2020-01-01", what="Velha")
     gitops.commit(data, "sec: week")
     code, out, _ = cli("week")
     assert code == 0 and [c["subject"] for c in out["commits"]] == ["sec: week"]
     assert [i["id"] for i in out["done"]] == [1] and [i["id"] for i in out["opened"]] == [1]
     code, out, _ = cli("week", "--since", "2019-01-01")
     assert [i["id"] for i in out["opened"]] == [1, 2]
+
+
+# ---- SQLite: sec.sql is the tracked file, sec.db follows it (CONTRACTS §3.5, §4.3)
+import sqlite3  # noqa: E402
+
+
+def _tool_write(data, msg, **item):
+    with db.write(data) as conn:
+        add_item(conn, conn.execute("SELECT coalesce(max(id),0)+1 FROM items").fetchone()[0], **item)
+    return gitops.commit(data, msg)
+
+
+def _hand_edit_db(data, sql="UPDATE items SET what = 'edited by hand' WHERE id = 1"):
+    c = sqlite3.connect(data / "sec.db")
+    c.execute(sql)
+    c.commit()
+    c.close()
+
+
+def test_two_writes_in_one_batch_make_one_commit(data):
+    before = len(subjects(data))
+    with db.write(data) as conn:
+        add_item(conn, 1)
+    with db.write(data) as conn:
+        add_item(conn, 2, what="Other")
+    assert gitops.commit(data, "sec: batch") and len(subjects(data)) == before + 1
+    assert git(data, "show", "--name-only", "--format=", "HEAD").split() == ["sec.sql"]
+
+
+def test_a_done_is_a_one_line_diff_of_sec_sql(data):
+    _tool_write(data, "sec: add")
+    with db.write(data) as conn:
+        conn.execute("UPDATE items SET done = 1, done_date = '2026-11-20' WHERE id = 1")
+    gitops.commit(data, "sec: done #1")
+    stat = git(data, "show", "--numstat", "--format=", "HEAD").split()
+    assert stat[:3] == ["1", "1", "sec.sql"]
+
+
+def test_snapshot_commits_a_hand_edit_of_the_db(data, cli):
+    _tool_write(data, "sec: add")
+    _hand_edit_db(data)
+    code, out, _ = cli("snapshot")
+    assert code == 0 and out["db"] == "db-changed" and out["pre_commit"]
+    assert subjects(data)[0] == gitops.MANUAL_SUBJECT
+    assert "edited by hand" in (data / "sec.sql").read_text(encoding="utf-8")
+    assert git(data, "status", "--porcelain") == "" and db.status(data)["status"] == "clean"
+    assert cli("snapshot")[1] == {"pre_commit": None, "db": "clean"}
+
+
+def test_snapshot_rebuilds_the_db_after_a_hand_edit_of_sec_sql(data, cli):
+    _tool_write(data, "sec: add")
+    sql = data / "sec.sql"
+    sql.write_text(sql.read_text(encoding="utf-8").replace("'Do it'", "'Changed in git'"), encoding="utf-8")
+    code, out, _ = cli("snapshot")
+    assert out["db"] == "sql-changed" and out["pre_commit"]
+    assert db.connect(data).execute("SELECT what FROM items").fetchone()[0] == "Changed in git"
+    assert db.status(data)["status"] == "clean"
+
+
+def test_snapshot_conflict_and_keep_db(data, cli):
+    _tool_write(data, "sec: add")
+    _hand_edit_db(data)
+    sql = data / "sec.sql"
+    sql.write_text(sql.read_text(encoding="utf-8").replace("'Do it'", "'From git'"), encoding="utf-8")
+    code, _, err = cli("snapshot")
+    assert code == 2 and err["error"] == "db-conflict" and subjects(data)[0] == "sec: add"
+    code, out, _ = cli("snapshot", "--keep-db")
+    assert code == 0 and out["db"] == "conflict"
+    assert "edited by hand" in sql.read_text(encoding="utf-8") and "From git" not in sql.read_text(encoding="utf-8")
+
+
+def test_commit_refuses_while_the_db_has_unsaved_edits(data, cli):
+    _tool_write(data, "sec: add")
+    _hand_edit_db(data)
+    (data / "notes.md").write_text("more\n")
+    code, _, err = cli("commit", "sec: x")
+    assert code == 2 and err["error"] == "snapshot-required"
+    assert subjects(data)[0] == "sec: add"
+
+
+def test_commit_works_in_a_folder_without_a_database(tmp_path):
+    d = tmp_path / "plain"
+    d.mkdir()
+    git(d, "init", "-q", "-b", "main")
+    git(d, "config", "user.name", "T")
+    git(d, "config", "user.email", "t@example.com")
+    (d / "a.md").write_text("1\n")
+    assert gitops.commit(d, "sec: plain")
+
+
+def test_undo_rebuilds_the_db(data, cli):
+    _tool_write(data, "sec: first")
+    _tool_write(data, "sec: second", what="Second")
+    code, out, _ = cli("undo")
+    assert code == 0 and out["subject"] == "sec: second" and out["db"] == "rebuilt"
+    assert [r[0] for r in db.connect(data).execute("SELECT what FROM items")] == ["Do it"]
+    assert db.status(data)["status"] == "clean"
+    with db.write(data) as conn:  # writes work right after an undo
+        add_item(conn, 5)
+
+
+def test_undo_refuses_after_a_hand_edit_of_the_db_then_force(data, cli):
+    with db.write(data) as conn:  # rows between items and kb_docs keep git from seeing adjacent hunks
+        conn.execute("INSERT INTO clients(slug, name) VALUES('acme', 'Acme')")
+        conn.execute("INSERT INTO log(client, date, text) VALUES('acme', '2026-11-01', 'hi')")
+    gitops.commit(data, "sec: seed")
+    _tool_write(data, "sec: first")
+    _hand_edit_db(data, "INSERT INTO kb_docs VALUES('knowledge/x.md', 'X', 'by hand')")
+    code, _, err = cli("undo")
+    assert code == 2 and err["error"] == "undo-manual-edits" and err["details"] == {"files": ["sec.sql"]}
+    code, out, err = cli("undo", "--force")
+    assert code == 0 and out["db"] == "rebuilt", err
+    assert subjects(data)[:3] == ["sec: undo first", gitops.MANUAL_SUBJECT, "sec: first"]
+    conn = db.connect(data)
+    assert conn.execute("SELECT count(*) FROM items").fetchone()[0] == 0
+    assert conn.execute("SELECT body FROM kb_docs").fetchone()[0] == "by hand"  # the hand edit is kept
+
+
+def test_undo_after_git_checkout_of_an_older_sec_sql(data):
+    _tool_write(data, "sec: one")
+    old = (data / "sec.sql").read_text(encoding="utf-8")
+    _tool_write(data, "sec: two", what="Two")
+    (data / "sec.sql").write_text(old, encoding="utf-8")  # like `git checkout <old> -- sec.sql`
+    assert [r[0] for r in db.connect(data).execute("SELECT what FROM items")] == ["Do it"]  # read sees old
+    with db.write(data) as conn:                       # the next write rebuilds first
+        add_item(conn, 9, what="Nine")
+    assert [r[0] for r in db.connect(data).execute("SELECT what FROM items ORDER BY id")] == ["Do it", "Nine"]
+
+
+def test_undo_that_removes_sec_sql_removes_the_db(tmp_path):
+    d = tmp_path / "v1"
+    d.mkdir()
+    git(d, "init", "-q", "-b", "main")
+    git(d, "config", "user.name", "T")
+    git(d, "config", "user.email", "t@example.com")
+    (d / ".gitignore").write_text("sec.db\n")
+    (d / "a.md").write_text("1\n")
+    git(d, "add", "-A")
+    git(d, "commit", "-qm", "init")
+    make_v2(d)
+    gitops.commit(d, "sec: migrate")
+    assert (d / "sec.db").exists()
+    info = {}
+    gitops.undo(d, info=info)
+    assert info["db"] == "removed" and not (d / "sec.db").exists() and not (d / "sec.sql").exists()
+
+
+def test_week_reads_done_and_opened_from_the_db(data, cli):
+    today = datetime.now().astimezone().date().isoformat()
+    _tool_write(data, "sec: add", date=today, what="Fresh")
+    out = cli("week")[1]
+    assert [i["what"] for i in out["opened"]] == ["Fresh"] and out["commits"][0]["subject"] == "sec: add"

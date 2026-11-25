@@ -1,21 +1,28 @@
-"""``sec.py migrate``: number a legacy pending file and link pairs from a seed.
+"""``sec.py migrate``: read v1 Markdown data into SQLite (CONTRACTS v2 §3.6, §4.4, §4.5).
 
-A legacy item is a plain checkbox or bullet line (``- [ ] text``, ``- [x] text``,
-``- text``, or a whole-line ``~~text~~`` meaning done) inside a known section.
-It becomes a canonical line with the next free id, origin ``A``, the account of
-its ``###`` subsection, and the migration date. Canonical lines, headings and
-every other line stay byte for byte. A second run changes nothing.
+Two jobs live here:
+
+* the v1 pending-file conversion (number legacy lines, link pairs from a seed),
+  which now runs in memory on the text of ``pendencias.md``;
+* ``import_markdown``: every v1 file (pending, accounts, clients, knowledge
+  documents, state) into an in-memory database, behind a losslessness gate.
+  Nothing is written unless the gate passes.
+
 Stdlib only.
 """
 from __future__ import annotations
 
+import contextlib
 import difflib
+import json
 import re
+import sqlite3
 import unicodedata
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from . import EXIT_FINDINGS, EXIT_OK, SecError, emit, load_context
+from . import EXIT_FINDINGS, EXIT_OK, SecError, db, emit, load_context
 from . import pending as P
+from . import state as S
 
 SEED_NAME = "links-seed.txt"
 NO_ACCOUNT = "—"
@@ -25,6 +32,104 @@ _TAG = re.compile(r"^(feito \d{4}-\d{2}-\d{2}|par #\d+|fonte .*)$")
 _NOID = re.compile(r"^- \[( |x)\] (\d{4}-\d{2}-\d{2} \([^)]*\) \| .*)$")
 DONE = "done"
 _CONTROL = P._CONTROL
+
+
+# ------------------------------------------------------------------ v1 pending file
+class MdDoc:
+    """A v1 ``pendencias.md`` read line by line (kept for the migration only)."""
+
+    def __init__(self, lines, items, broken, sections, notes, preamble_end):
+        self.lines = lines          # list[str] with line endings
+        self.items = items          # list[Item] in file order (``line``/``raw`` set)
+        self.broken = broken        # list[(line_no 1-based, text)]
+        self.sections = sections
+        self.notes = notes          # list[(section title, subsection, text)]
+        self.preamble_end = preamble_end  # index of the first level-2 heading, or None
+
+    @classmethod
+    def parse(cls, text: str, sections: P.Sections) -> "MdDoc":
+        lines = text.splitlines(keepends=True)
+        items, broken, notes = [], [], []
+        owner = sub = section = None
+        archived = False
+        preamble_end = None
+        for n, line in enumerate(lines):
+            body = line.rstrip("\r\n")
+            h = P._HEAD.match(body)
+            if h:
+                level, title = len(h.group(1)), h.group(2)
+                if level <= 2:
+                    owner, sub = sections.owner_of(title), None
+                    if level == 2 and preamble_end is None:
+                        preamble_end = n
+                    if owner is not None:
+                        section, archived = title, sections.is_done_section(title)
+                        continue
+                    if preamble_end is not None:
+                        section, archived = title, False
+                        notes.append((title, "", body))
+                    continue
+                if level == 3 and owner is not None:
+                    sub = title
+                    continue
+                if preamble_end is not None:
+                    notes.append((section or "", sub or "", body))
+                continue
+            it = P.parse_item_line(body)
+            if it == "broken":
+                broken.append((n + 1, body))
+                notes.append((section or "", sub or "", body))
+            elif it is not None:
+                it.owner, it.subsection, it.line, it.raw = owner, sub, n, body
+                it.archived = archived
+                items.append(it)
+            elif body.strip() and preamble_end is not None:
+                notes.append((section or "", sub or "", body))
+        return cls(lines, items, broken, sections, notes, preamble_end)
+
+    def render(self) -> str:
+        out = list(self.lines)
+        for it in self.items:
+            if it.line >= 0:
+                old = out[it.line]
+                end = old[len(old.rstrip("\r\n")):]
+                out[it.line] = (it.raw if it.raw is not None else it.format()) + end
+        return "".join(out)
+
+    def get(self, id_: int) -> P.Item:
+        for it in self.items:
+            if it.id == id_:
+                return it
+        raise P.PendingError(f"item #{id_} not found")
+
+    def next_id(self) -> int:
+        return max((i.id for i in self.items), default=0) + 1
+
+    def counts(self):
+        return P.counts(self.items, self.sections.partners)
+
+    def check(self):
+        """Problems as strings; empty list means the file is sound."""
+        probs = [f"line {n}: malformed item: {t[:60]}" for n, t in self.broken]
+        seen = {}
+        for it in self.items:
+            if it.id in seen:
+                probs.append(f"line {it.line + 1}: duplicate id #{it.id}")
+            seen[it.id] = it
+            if it.owner is None:
+                probs.append(f"line {it.line + 1}: #{it.id} is outside any known section")
+            if it.done and not it.done_date and not it.struck:
+                probs.append(f"line {it.line + 1}: #{it.id} is done without a 'feito' date")
+            if not it.done and it.done_date:
+                probs.append(f"line {it.line + 1}: #{it.id} is open but has a 'feito' date")
+        for it in self.items:
+            if it.pair is not None:
+                other = seen.get(it.pair)
+                if other is None:
+                    probs.append(f"#{it.id}: pair #{it.pair} does not exist")
+                elif other.pair != it.id:
+                    probs.append(f"#{it.id}: pair #{it.pair} is not linked back")
+        return probs
 
 
 def _fold(text):
@@ -80,7 +185,7 @@ def _fill_context(rest):
 def _convert(text, sections, today, legacy_date=None, legacy_origin=None):
     own_date, own_origin = legacy_date or today, legacy_origin or "A"
     lines = text.splitlines(keepends=True)
-    next_id = P.Doc.parse(text, sections).next_id()
+    next_id = MdDoc.parse(text, sections).next_id()
     owner = sub = None
     in_done = False
     converted = skipped = headings = 0
@@ -103,7 +208,7 @@ def _convert(text, sections, today, legacy_date=None, legacy_origin=None):
             elif len(h.group(1)) == 3:
                 sub = h.group(2)
             continue
-        if isinstance(P._parse_item(body), P.Item) or owner is None:
+        if isinstance(P.parse_item_line(body), P.Item) or owner is None:
             continue  # already canonical, or outside a known section
         struck = _STRUCK.match(body)
         inner = struck.group(1) if struck else body
@@ -111,7 +216,7 @@ def _convert(text, sections, today, legacy_date=None, legacy_origin=None):
         if noid:  # canonical fields, only the id is missing
             box, rest = noid.groups()
             cand = f"- [{box}] #{next_id} {_fill_context(rest)}"
-            item = P._parse_item(cand)
+            item = P.parse_item_line(cand)
             if not isinstance(item, P.Item):
                 skipped += 1
                 continue
@@ -155,7 +260,7 @@ def read_seed(path: Path):
 
 
 def _link(text, sections, pairs):
-    doc = P.Doc.parse(text, sections)
+    doc = MdDoc.parse(text, sections)
     for a, b in pairs:
         for x in (a, b):
             try:
@@ -190,7 +295,7 @@ def migrate_text(text, cfg, today, pairs=(), legacy_date=None, legacy_origin=Non
     """
     sections = P.Sections.from_config(cfg)
     new, converted, skipped, headings = _convert(text, sections, today, legacy_date, legacy_origin)
-    doc = P.Doc.parse(new, sections)
+    doc = MdDoc.parse(new, sections)
     if not doc.items and any(l.startswith("- ") for l in new.splitlines()):
         found = [h.group(2) for h in (P._HEAD.match(l) for l in new.splitlines())
                  if h and len(h.group(1)) == 2]
@@ -201,7 +306,7 @@ def migrate_text(text, cfg, today, pairs=(), legacy_date=None, legacy_origin=Non
                        exit_code=EXIT_FINDINGS, expected=_expected_titles(sections), found=found)
     if pairs:
         new = _link(new, sections, pairs)
-        doc = P.Doc.parse(new, sections)
+        doc = MdDoc.parse(new, sections)
     problems = doc.check() if new != text else []
     if problems:  # never hand back (or write) a file that `check` would reject
         raise SecError("migrate-check-failed", "the migrated file would not pass check; nothing written",
@@ -211,35 +316,500 @@ def migrate_text(text, cfg, today, pairs=(), legacy_date=None, legacy_origin=Non
                  "counts": doc.counts()}
 
 
+
+# ------------------------------------------------------------------ md -> SQLite
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_LOG_ROW = re.compile(r"^- (\d{4}-\d{2}-\d{2}): (.*)$")
+_SEP_CELL = re.compile(r"^-+$")
+_SLUG = re.compile(r"^[a-z0-9-]+$")
+_H1 = re.compile(r"^# (.*?)\s*$")
+_H2 = re.compile(r"^## (.*?)\s*$")
+
+
+def _lossy(files, detail):
+    raise SecError("migrate-lossy", "an import would lose data; nothing was written",
+                   exit_code=EXIT_FINDINGS, files=sorted(files), first_diff=detail)
+
+
+def _first_diff(a_lines, b_lines, a_name="source", b_name="imported"):
+    diff = list(difflib.unified_diff(a_lines, b_lines, a_name, b_name, lineterm="", n=1))
+    return "\n".join(diff[:10])
+
+
+def _strip_blank_edges(lines):
+    lines = list(lines)
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return lines
+
+
+def _canon(line):
+    """Comparison form of one line: no trailing space; table rows by their cells."""
+    line = line.rstrip()
+    if line.startswith("|"):
+        return "|".join(c.strip() for c in line.split("|"))
+    return line
+
+
+def canon_lines(text):
+    text = text[1:] if text.startswith("﻿") else text
+    return [c for c in (_canon(l) for l in text.splitlines()) if c]
+
+
+def _cells(line):
+    inner = line.strip()
+    if not (inner.startswith("|") and inner.endswith("|")) or "\\|" in inner or len(inner) < 2:
+        return None
+    return [c.strip() for c in inner[1:-1].split("|")]
+
+
+# -- accounts index
+def parse_accounts_text(text):
+    """(rows, preamble): index rows and the lines that are not part of the table."""
+    rows, other = [], []
+    for line in text.splitlines():
+        cells = _cells(line)
+        if cells is None:
+            other.append(line)
+            continue
+        if len(cells) < 4 or set(cells[0]) <= set("-: ") or cells[0].lower() == "account":
+            continue
+        rows.append({"name": cells[0], "slug": cells[1], "file": cells[3],
+                     "aliases": [a.strip() for a in cells[2].split(",") if a.strip()]})
+    return rows, "\n".join(_strip_blank_edges(other))
+
+
+def _aliases_from_preamble(preamble):
+    for line in preamble.splitlines():
+        m = re.match(r"^\s*Aliases[^:]*:\s*(.*)$", line)
+        if m:
+            raw = m.group(1).strip()
+            if raw in ("", "—", "-"):
+                return []
+            return [a.strip() for a in re.split(r"[,;]", raw) if a.strip() and a.strip() != "—"]
+    return []
+
+
+# -- one client file
+def _table_of(body):
+    """(intro lines, columns, rows) when ``body`` is optional intro + one table; else None."""
+    start = next((i for i, l in enumerate(body) if l.lstrip().startswith("|")), None)
+    if start is None:
+        return None
+    table = []
+    for line in body[start:]:
+        if not line.strip():
+            continue
+        if not line.lstrip().startswith("|"):
+            return None
+        table.append(line)
+    if len(table) < 2:
+        return None
+    header, sep, rows = _cells(table[0]), _cells(table[1]), [_cells(l) for l in table[2:]]
+    if header is None or sep is None or len(sep) != len(header) \
+            or not all(_SEP_CELL.match(c) for c in sep) or any(r is None or len(r) != len(header) for r in rows):
+        return None
+    return body[:start], header, rows
+
+
+def _bullets_of(body):
+    """(intro lines, [text]) for intro + ``- `` bullets with indented continuation lines."""
+    first = next((i for i, l in enumerate(body) if l.startswith("- ")), None)
+    if first is None:
+        return body, []
+    out = []
+    for line in body[first:]:
+        if line.startswith("- "):
+            out.append([line[2:].rstrip()])
+        elif not line.strip():
+            continue
+        elif line[0] in " \t":
+            out[-1].append(line.rstrip())
+        else:
+            return None
+    if any(not b[0].strip() for b in out):
+        return None
+    return body[:first], ["\n".join(b) for b in out]
+
+
+def _log_of(body):
+    first = next((i for i, l in enumerate(body) if _LOG_ROW.match(l)), None)
+    if first is None:
+        return body, []
+    out = []
+    for line in body[first:]:
+        if not line.strip():
+            continue
+        m = _LOG_ROW.match(line)
+        if not m:
+            return None
+        out.append((m.group(1), m.group(2).rstrip()))
+    return body[:first], out
+
+
+def parse_client_md(text):
+    """``{"title", "preamble", "sections": [{"title", "kind", "intro", "columns", "rows"}]}``.
+
+    A structured section whose body does not fit its grammar, or would not render back to the
+    same lines, is kept as a ``text`` section with its body verbatim (§4.4).
+    """
+    from . import clients  # noqa: PLC0415
+
+    lines = (text[1:] if text.startswith("﻿") else text).splitlines()
+    title = None
+    first = 0
+    for i, line in enumerate(lines):
+        m = _H1.match(line)
+        if m:
+            title, first = m.group(1), i + 1
+            break
+        if line.strip():
+            break
+    blocks, current = [], None
+    pre = []
+    for line in lines[first:]:
+        m = _H2.match(line)
+        if m:
+            current = {"title": m.group(1), "body": []}
+            blocks.append(current)
+        elif current is None:
+            pre.append(line)
+        else:
+            current["body"].append(line)
+    sections, used = [], set()
+    for block in blocks:
+        body = block["body"]
+        kind = clients.section_kind(block["title"])
+        sec = {"title": block["title"], "kind": "text", "intro": "\n".join(_strip_blank_edges(body)),
+               "columns": None, "rows": []}
+        if kind != "text" and kind not in used:
+            fit = {"people": _table_of, "stack": _bullets_of, "projects": _bullets_of,
+                   "log": _log_of}[kind](body)
+            if fit is not None:
+                cand = {"title": block["title"], "kind": kind,
+                        "intro": "\n".join(_strip_blank_edges(fit[0])),
+                        "columns": fit[1] if kind == "people" else None,
+                        "rows": fit[2] if kind == "people" else fit[1]}
+                if canon_lines("\n".join(_section_lines(cand))) == canon_lines("\n".join(body)):
+                    sec = cand
+                    used.add(kind)
+        sections.append(sec)
+    return {"title": title, "preamble": "\n".join(_strip_blank_edges(pre)), "sections": sections}
+
+
+def _section_lines(sec):
+    out = sec["intro"].split("\n") if sec["intro"] else []
+    if sec["kind"] == "people":
+        cols = sec["columns"]
+        out += ["| " + " | ".join(cols) + " |", "|" + "|".join("---" for _ in cols) + "|"]
+        out += ["| " + " | ".join(r) + " |" for r in sec["rows"]]
+    elif sec["kind"] in ("stack", "projects"):
+        out += [f"- {t}" for t in sec["rows"]]
+    elif sec["kind"] == "log":
+        out += [f"- {d}: {t}" for d, t in sec["rows"]]
+    return out
+
+
+def _insert_client(mem, ids, slug, name, aliases, parsed):
+    mem.execute("INSERT INTO clients(slug, name, aliases, title, preamble) VALUES(?,?,?,?,?)",
+                (slug, name, db.canonical_json(aliases), parsed["title"] if parsed else None,
+                 parsed["preamble"] if parsed else ""))
+    counts = {"people": 0, "stack": 0, "projects": 0, "log": 0, "text": 0}
+    for pos, sec in enumerate(parsed["sections"] if parsed else [], 1):
+        kind = sec["kind"]
+        mem.execute("INSERT INTO client_sections(client, pos, kind, title, intro, columns) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (slug, pos, kind, sec["title"], sec["intro"],
+                     db.canonical_json(sec["columns"]) if kind == "people" else None))
+        counts[kind] += len(sec["rows"]) if kind != "text" else 1
+        if kind == "people":
+            for cells in sec["rows"]:
+                ids["people"] += 1
+                mem.execute("INSERT INTO people VALUES(?,?,?)", (ids["people"], slug, db.canonical_json(cells)))
+        elif kind in ("stack", "projects"):
+            for text in sec["rows"]:
+                ids[kind] += 1
+                mem.execute(f"INSERT INTO {kind} VALUES(?,?,?)", (ids[kind], slug, text))  # noqa: S608
+        elif kind == "log":  # file order is newest first: the first line gets the highest id
+            ids["log"] += len(sec["rows"])
+            for k, (date, text) in enumerate(sec["rows"]):
+                mem.execute("INSERT INTO log VALUES(?,?,?,?)", (ids["log"] - k, slug, date, text))
+    return counts
+
+
+def _read_text(path, rel):
+    try:
+        return P.read_exact(path)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SecError("migrate-unreadable", f"cannot read {rel}: {exc}", exit_code=EXIT_FINDINGS,
+                       file=rel) from exc
+
+
+def _safe_rel(rel, base, what):
+    p = PurePosixPath(rel)
+    if p.is_absolute() or ".." in p.parts or p.parts[:len(PurePosixPath(base).parts)] != PurePosixPath(base).parts:
+        raise SecError("invalid-path", f"{what} path is outside the clients folder", file=rel)
+    return rel
+
+
+def _import_pending(data_dir, cfg, mem, report, today, pairs, legacy_date, legacy_origin):
+    path = data_dir / cfg["paths"]["pending"]
+    if not path.is_file():
+        return
+    rel = path.relative_to(data_dir).as_posix()
+    report["sources"].append(rel)
+    text = _read_text(path, rel)
+    new, info = migrate_text(text, cfg, today, pairs, legacy_date, legacy_origin)
+    report.update(converted=info["converted"], skipped=info["skipped"],
+                  headings_rewritten=info["headings"])
+    sections = P.Sections.from_config(cfg)
+    doc = MdDoc.parse(new, sections)
+    seen, bad = set(), []
+    for it in doc.items:
+        if it.owner is None:
+            bad.append(f"#{it.id} is outside any known section (line {it.line + 1})")
+        elif it.id in seen:
+            bad.append(f"#{it.id} is duplicated (line {it.line + 1})")
+        seen.add(it.id)
+    if bad:
+        _lossy([rel], "\n".join(bad[:10]))
+    for it in doc.items:
+        mem.execute("INSERT INTO items VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (it.id, it.owner, int(it.done), int(it.struck), int(it.archived), it.date,
+                     it.origin, it.account, it.project, it.what, it.context, it.done_date, it.pair,
+                     it.source, it.subsection))
+    pre = "".join(doc.lines if doc.preamble_end is None else doc.lines[:doc.preamble_end])
+    if pre.strip():
+        mem.execute("INSERT INTO meta VALUES('pending.preamble', ?)", (pre,))
+    if doc.notes:
+        mem.execute("INSERT INTO meta VALUES('pending.notes', ?)",
+                    ("\n".join(f"{s} / {sub}: {t}" for s, sub, t in doc.notes),))
+        report["notes"].append(f"{rel}: {len(doc.notes)} free-text line(s) kept in meta")
+    stored = {i.id: i for i in P.fetch_items(mem)}
+    diffs = [f"{it.raw!r} != {stored[it.id].format()!r}" for it in doc.items
+             if stored[it.id].format() != it.raw]
+    if diffs:
+        _lossy([rel], "\n".join(diffs[:10]))
+    report["items"] = len(doc.items)
+
+
+def _client_files(data_dir, cfg):
+    cdir = data_dir / cfg["paths"]["clients"]
+    if not cdir.is_dir():
+        return []
+    return sorted(p for p in cdir.glob("*.md") if p.is_file() and not p.name.startswith("_"))
+
+
+def _import_clients(data_dir, cfg, mem, report):
+    from . import clients  # noqa: PLC0415
+
+    cbase = cfg["paths"]["clients"]
+    index_path = data_dir / cfg["paths"]["accounts"]
+    rows, preamble = [], ""
+    if index_path.is_file():
+        irel = index_path.relative_to(data_dir).as_posix()
+        report["sources"].append(irel)
+        rows, preamble = parse_accounts_text(_read_text(index_path, irel))
+        if preamble:
+            mem.execute("INSERT INTO meta VALUES('accounts.preamble', ?)", (preamble,))
+    taken, entries, claimed = set(), [], set()
+    for row in rows:
+        slug = row["slug"]
+        if not _SLUG.match(slug) or slug in taken:
+            _lossy([cfg["paths"]["accounts"]], f"index slug {slug!r} is invalid or repeated")
+        taken.add(slug)
+        rel = _safe_rel(row["file"], cbase, "client file")
+        claimed.add(rel)
+        entries.append((slug, row["name"], row["aliases"], rel))
+    for path in _client_files(data_dir, cfg):
+        rel = path.relative_to(data_dir).as_posix()
+        if rel in claimed:
+            continue
+        parsed = parse_client_md(_read_text(path, rel))
+        name = parsed["title"] or path.stem
+        slug = path.stem if _SLUG.match(path.stem) else clients.slugify(name)
+        if not slug or slug in taken:
+            _lossy([rel], f"cannot give this unindexed client file a unique slug ({slug!r})")
+        taken.add(slug)
+        entries.append((slug, name, _aliases_from_preamble(parsed["preamble"]), rel))
+        report["unindexed"].append(rel)
+    ids = {"people": 0, "stack": 0, "projects": 0, "log": 0}
+    bad = []
+    for slug, name, aliases, rel in sorted(entries):
+        path = data_dir / rel
+        parsed, source = None, None
+        if path.is_file():
+            source = _read_text(path, rel)
+            if rel not in report["sources"]:
+                report["sources"].append(rel)
+            parsed = parse_client_md(source)
+        counts = _insert_client(mem, ids, slug, name, aliases, parsed)
+        report["clients"] += 1
+        for k in ("people", "stack", "projects", "log"):
+            report[k] += counts[k]
+        report["sections_text"] += counts["text"]
+        if source is not None:
+            want, got = canon_lines(source), canon_lines(clients.render_md(mem, slug))
+            if want != got:
+                bad.append((rel, _first_diff(want, got)))
+    if bad:
+        _lossy([b[0] for b in bad], bad[0][1])
+
+
+def _import_kb(data_dir, cfg, mem, report):
+    kdir = data_dir / "knowledge"
+    if not kdir.is_dir():
+        return
+    skip = {(data_dir / cfg["paths"]["accounts"]).resolve()}
+    assets = (data_dir / cfg["paths"]["assets"]).resolve()
+    cdir = (data_dir / cfg["paths"]["clients"]).resolve()
+    for path in sorted(kdir.rglob("*.md")):
+        res = path.resolve()
+        if (path.is_symlink() or not path.is_file() or res in skip or assets in res.parents
+                or (res.parent == cdir and not path.name.startswith("_"))):
+            if path.is_symlink():
+                report["notes"].append(f"{path.relative_to(data_dir).as_posix()}: symlink not imported")
+            continue
+        rel = path.relative_to(data_dir).as_posix()
+        body = _read_text(path, rel)
+        m = next((_H1.match(l) for l in body.lstrip("﻿").splitlines() if _H1.match(l)), None)
+        title = m.group(1) if m else path.stem
+        mem.execute("INSERT INTO kb_docs VALUES(?,?,?)", (rel, title, body))
+        report["sources"].append(rel)
+        report["kb_docs"] += 1
+        if not re.fullmatch(r"knowledge/[a-z0-9][a-z0-9._/-]*\.md", rel):
+            report["notes"].append(f"{rel}: path is not addressable by `kb show` (use lowercase)")
+    stored = dict(mem.execute("SELECT path, body FROM kb_docs"))
+    for rel in [r for r in stored if stored[r] != _read_text(data_dir / r, r)]:
+        _lossy([rel], "stored body differs from the file")
+
+
+def _import_state(data_dir, cfg, mem, report):
+    path = data_dir / cfg["paths"]["state"] / S.STATE_FILE
+    if not path.is_file():
+        return
+    rel = path.relative_to(data_dir).as_posix()
+    report["sources"].append(rel)
+    data = S.parse_state_json(_read_text(path, rel))
+    for key, value in data.items():
+        mem.execute("INSERT INTO state VALUES(?,?)", (key, db.canonical_json(value)))
+    stored = {k: json.loads(v) for k, v in mem.execute("SELECT key, value FROM state")}
+    if stored != data:
+        _lossy([rel], "state JSON does not round-trip")
+    report["state_keys"] = len(data)
+
+
+def import_markdown(data_dir, cfg, *, today, pairs=(), legacy_date=None, legacy_origin=None):
+    """Read every v1 file into a new in-memory database. Writes nothing.
+
+    Returns ``(conn, report)``. Raises ``migrate-lossy`` (exit 1) when something would not
+    survive, and the v1 migration errors for the pending file.
+    """
+    data_dir = Path(data_dir)
+    mem = sqlite3.connect(":memory:", isolation_level=None)
+    mem.executescript(db.SCHEMA_SQL)
+    mem.execute("PRAGMA foreign_keys=ON")
+    report = {"items": 0, "clients": 0, "people": 0, "stack": 0, "projects": 0, "log": 0,
+              "sections_text": 0, "kb_docs": 0, "state_keys": 0, "notes": [], "converted": 0,
+              "skipped": 0, "headings_rewritten": 0, "unindexed": [], "sources": []}
+    try:
+        _import_pending(data_dir, cfg, mem, report, today, pairs, legacy_date, legacy_origin)
+        _import_clients(data_dir, cfg, mem, report)
+        _import_kb(data_dir, cfg, mem, report)
+        _import_state(data_dir, cfg, mem, report)
+    except BaseException:
+        mem.close()
+        raise
+    report["sources"] = sorted(dict.fromkeys(report["sources"]))
+    return mem, report
+
+
+# ------------------------------------------------------------------ writing the result
+def seed_pairs(data_dir, seed=None):
+    path = Path(seed) if seed else data_dir / SEED_NAME
+    if seed and not path.is_absolute():
+        path = data_dir / path
+    if seed and not path.is_file():
+        raise SecError("seed-not-found", f"seed file {path.name} not found")
+    return read_seed(path) if path.is_file() else []
+
+
+def _has_data(data_dir):
+    try:
+        conn = db.connect(data_dir)
+    except SecError as exc:
+        if exc.code == "db-missing":
+            return False
+        raise
+    with contextlib.closing(conn):
+        return bool(conn.execute("SELECT 1 FROM items UNION ALL SELECT 1 FROM clients LIMIT 1").fetchone())
+
+
+def copy_into(data_dir, mem):
+    """Replace the tables of ``sec.db`` with the contents of ``mem`` (state rows are merged)."""
+    db.init(data_dir)
+    with db.write(data_dir) as conn:
+        for table in reversed(db.TABLES):
+            if table != "state":
+                conn.execute(f"DELETE FROM {table}")  # noqa: S608
+        for table in db.TABLES:
+            rows = mem.execute(f"SELECT * FROM {table}").fetchall()  # noqa: S608
+            if rows:
+                marks = ",".join("?" * len(rows[0]))
+                verb = "INSERT OR REPLACE" if table == "state" else "INSERT"
+                conn.executemany(f"{verb} INTO {table} VALUES({marks})", rows)  # noqa: S608
+
+
+def remove_sources(data_dir, rels):
+    """Delete imported md files (``git rm`` when tracked), then empty parent folders."""
+    from . import gitops  # noqa: PLC0415
+
+    for rel in rels:
+        tracked = gitops._git(data_dir, "ls-files", "--error-unmatch", "--", rel, check=False).returncode == 0
+        if tracked:
+            gitops._git(data_dir, "rm", "-q", "-f", "--", rel)
+        else:
+            (data_dir / rel).unlink(missing_ok=True)
+        parent = (data_dir / rel).parent
+        while parent != data_dir and parent.is_dir() and not any(parent.iterdir()):
+            parent.rmdir()
+            parent = parent.parent
+
+
 def _cmd_migrate(args) -> int:
     ctx = load_context(args.data)
-    path = ctx.path("pending")
-    if not path.exists():
-        raise SecError("pending-not-found", "pending file does not exist; nothing to migrate")
-    seed = Path(args.seed) if args.seed else ctx.data_dir / SEED_NAME
-    if args.seed and not seed.is_absolute():
-        seed = ctx.data_dir / seed
-    if args.seed and not seed.is_file():
-        raise SecError("seed-not-found", f"seed file {seed.name} not found")
-    pairs = read_seed(seed) if seed.is_file() else []
-    old = P.read_exact(path)
+    data_dir = ctx.data_dir
+    pairs = seed_pairs(data_dir, args.seed)
     today = P._date(args.date) if args.date else P._today(ctx.config)
     legacy_date = P._date(args.legacy_date) if args.legacy_date else None
-    new, info = migrate_text(old, ctx.config, today, pairs, legacy_date, args.legacy_origin)
-    diff = "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
-                                        "a/" + path.name, "b/" + path.name))
-    changed = new != old
-    if changed and not args.dry_run:
-        P._require_current_schema(ctx.config)
-        P._save(path, P.Doc.parse(new, P.Sections.from_config(ctx.config)))
-    emit({"changed": changed, "diff": diff, "counts": info["counts"],
-          "converted": info["converted"], "skipped": info["skipped"],
-          "headings_rewritten": info["headings"]})
+    mem, report = import_markdown(data_dir, ctx.config, today=today, pairs=pairs,
+                                  legacy_date=legacy_date, legacy_origin=args.legacy_origin)
+    with contextlib.closing(mem):
+        counts = P.counts(P.fetch_items(mem), P.Sections.from_config(ctx.config).partners)
+        sources = report["sources"]
+        out = {"changed": bool(sources), "diff": "", "counts": counts,
+               "converted": report["converted"], "skipped": report["skipped"],
+               "headings_rewritten": report["headings_rewritten"], "imported": report, "removed": []}
+        if not sources:
+            emit(out)
+            return EXIT_OK
+        lines = db.dump(mem).count("\n")
+        out["diff"] = f"{db.SQL_NAME}: +{lines} lines; removed: {len(sources)} files"
+        if not args.dry_run:
+            if _has_data(data_dir):
+                raise SecError("db-exists", f"{db.DB_NAME} already holds items or clients; "
+                               "refusing to import over it")
+            copy_into(data_dir, mem)
+            remove_sources(data_dir, sources)
+            out["removed"] = sources
+    emit(out)
     return EXIT_OK
 
 
 def register(subparsers) -> None:
-    p = subparsers.add_parser("migrate", help="number a legacy pending file and link pairs")
+    p = subparsers.add_parser("migrate", help="import v1 Markdown data into SQLite")
     p.add_argument("--seed", metavar="FILE", help=f"pairs file (default <data>/{SEED_NAME})")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--date", help="date for converted items (default: today)")
