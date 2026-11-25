@@ -689,41 +689,57 @@ def _client_files(data_dir, cfg):
     return sorted(p for p in cdir.glob("*.md") if p.is_file() and not p.name.startswith("_"))
 
 
+def _plain_name(cell):
+    """First cell without markdown emphasis, code ticks or link syntax."""
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", cell.strip())
+    text = text.replace("**", "").replace("`", "").strip()
+    return text.strip("*_ ").strip() if text.startswith(("*", "_")) or text.endswith(("*", "_")) else text
+
+
 def index_names(text):
-    """First cell of every table row of an index in any layout (header and separator skipped)."""
-    names, seen_header = [], False
+    """Names (first cells) of the data rows of the FIRST markdown table of an index, any layout."""
+    names, seen_header, started = [], False, False
     for line in split_lines(text):
         cells = _cells(line)
         if cells is None:
+            if started:
+                break  # the first table ended
             continue
+        started = True
         if not seen_header:
             seen_header = True
             continue
         if all(set(c) <= set("-: ") for c in cells):
             continue
-        if cells[0].strip():
-            names.append(cells[0].strip())
+        names.append(_plain_name(cells[0]))
     return names
 
 
 def _name_only_entries(index_text, entries, taken, cbase, report):
-    """A client record (name only, nothing inferred) for each index row that has no client yet.
+    """Name-only client records for index rows that match no client yet (CONTRACTS §3.6, T15).
 
-    A row matches an existing client by slug, name or alias (folded); the slug of a new record is
-    ``clients.slugify(name)``, the same rule as every other client.
+    Nothing but the name is recorded. A row that matches a client by name, slug or alias is linked
+    to it (the index name becomes an alias); a new record gets ``clients.slugify(name)``.
     """
     from . import clients  # noqa: PLC0415
 
-    known = set()
-    for slug, name, aliases, _rel in entries:
-        known |= {_fold(slug), _fold(name), *(_fold(a) for a in aliases)}
+    def keys(e):
+        return {_fold(e[0]), _fold(e[1]), *(_fold(a) for a in e[2])}
+
     for name in index_names(index_text):
         slug = clients.slugify(name)
-        if not slug or slug in taken or _fold(name) in known or slug in known:
+        if not slug or name in ("—", "-"):
+            report["index_skipped"] += 1
+            continue
+        hit = next((e for e in entries if _fold(name) in keys(e) or slug == e[0]), None)
+        if hit is not None:
+            if _fold(name) not in keys(hit):
+                hit[2].append(name)
+            report["index_linked"] += 1
             continue
         taken.add(slug)
-        known |= {_fold(name), slug}
-        entries.append((slug, name, [], f"{cbase}/{slug}.md"))
+        entries.append([slug, name, [], f"{cbase}/{slug}.md"])
+        report["index_added"] += 1
         report["name_only"].append(slug)
 
 
@@ -765,13 +781,13 @@ def _import_clients(data_dir, cfg, mem, report):
         if not slug or slug in taken:
             _lossy([rel], f"cannot give this unindexed client file a unique slug ({slug!r})")
         taken.add(slug)
-        entries.append((slug, name, _aliases_from_preamble(parsed["preamble"]), rel))
+        entries.append([slug, name, _aliases_from_preamble(parsed["preamble"]), rel])
         report["unindexed"].append(rel)
     if report.get("accounts_index") == "kb":
         _name_only_entries(index_text, entries, taken, cbase, report)
     ids = {"people": 0, "stack": 0, "projects": 0, "log": 0}
     bad = []
-    for slug, name, aliases, rel in sorted(entries):
+    for slug, name, aliases, rel in sorted(entries, key=lambda e: e[0]):
         path = data_dir / rel
         parsed, source = None, None
         if path.is_file():
@@ -847,7 +863,7 @@ def import_markdown(data_dir, cfg, *, today, pairs=(), legacy_date=None, legacy_
     mem.execute("PRAGMA foreign_keys=ON")
     report = {"items": 0, "clients": 0, "people": 0, "stack": 0, "projects": 0, "log": 0,
               "sections_text": 0, "kb_docs": 0, "state_keys": 0, "notes": [], "converted": 0,
-              "skipped": 0, "headings_rewritten": 0, "unindexed": [], "name_only": [], "sources": [], "accounts_index": None}
+              "skipped": 0, "headings_rewritten": 0, "unindexed": [], "name_only": [], "index_added": 0, "index_linked": 0, "index_skipped": 0, "sources": [], "accounts_index": None}
     try:
         _import_pending(data_dir, cfg, mem, report, today, pairs, legacy_date, legacy_origin)
         _import_clients(data_dir, cfg, mem, report)

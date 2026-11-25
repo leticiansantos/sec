@@ -660,7 +660,8 @@ def test_index_with_another_header_is_kept_verbatim_as_kb_doc(md_folder):
         assert rep["accounts_index"] == "kb"
         assert mem.execute("SELECT body FROM kb_docs WHERE path='knowledge/accounts.md'").fetchone()[0] == text
         slugs = {r[0] for r in mem.execute("SELECT slug FROM clients")}
-        assert slugs == {"acme", "globex"}            # clients come from the files only
+        assert slugs == {"acme", "globex", "initech"}  # files, plus a name-only record for the new row
+        assert rep["index_added"] == 1 and rep["index_linked"] == 1
         assert "knowledge/accounts.md" in rep["sources"]
 
 
@@ -800,3 +801,83 @@ def test_people_table_still_ends_at_a_blank_line(md_folder):
     mem, _ = imp(md_folder.path)
     with contextlib.closing(mem):
         assert mem.execute("SELECT kind FROM client_sections WHERE client='acme'").fetchall() == [("text",)]
+
+
+THREE_COL = """# Accounts
+
+Some prose.
+
+| Account | Evidence | Pointers |
+|---|---|---|
+| **Initech** | seen in 3 meetings | slack:#initech |
+| [Umbrella Corp](https://example.com/u) | doc | none |
+| — | n/a | n/a |
+| Acme Corp | alias of a client file | x |
+| Globex | matches the title of a client file | x |
+| Initech BR | second row, other name | x |
+| initech | same slug as row one | x |
+| `Soylent` | code ticks | x |
+
+| Other | Table |
+|---|---|
+| Not Imported | y |
+"""
+
+
+def test_three_column_index_creates_name_only_clients(md_folder):
+    md_folder.write("knowledge/accounts.md", THREE_COL)
+    mem, rep = imp(md_folder.path)
+    with contextlib.closing(mem):
+        rows = mem.execute("SELECT slug, name, aliases, title, preamble FROM clients ORDER BY slug").fetchall()
+        by = {r[0]: r for r in rows}
+        assert set(by) == {"acme", "globex", "initech", "initech-br", "soylent", "umbrella-corp"}
+        assert by["initech"] == ("initech", "Initech", "[]", None, "")            # bold stripped, name only
+        assert by["umbrella-corp"][1] == "Umbrella Corp" and by["umbrella-corp"][3] is None
+        assert by["soylent"][1] == "Soylent"
+        assert json.loads(by["acme"][2]) == ["Acme Corp"]                        # file client already had it
+        assert by["acme"][3] == "Acme"                                           # file client untouched
+        assert mem.execute("SELECT count(*) FROM client_sections WHERE client='initech'").fetchone()[0] == 0
+        assert "not-imported" not in by                                          # only the first table
+        assert rep["index_added"] == 4 and rep["index_skipped"] == 1
+        assert rep["index_linked"] == 3      # Acme Corp (alias), Globex (title), `initech` (same slug)
+        assert mem.execute("SELECT body FROM kb_docs WHERE path='knowledge/accounts.md'").fetchone()[0] == THREE_COL
+
+
+def test_name_only_import_is_idempotent_and_never_duplicates(md_folder):
+    md_folder.write("knowledge/accounts.md", THREE_COL)
+    a = db.dump(imp(md_folder.path)[0])
+    b = db.dump(imp(md_folder.path)[0])
+    assert a == b
+
+
+def test_index_name_equal_to_a_file_clients_alias_is_linked_not_added(md_folder):
+    md_folder.write("knowledge/accounts.md", "# A\n\n| Account | Evidence |\n|---|---|\n| ACME CORP | x |\n| Acme | y |\n")
+    mem, rep = imp(md_folder.path)
+    with contextlib.closing(mem):
+        assert rep["index_added"] == 0 and rep["index_linked"] == 2
+        assert json.loads(mem.execute("SELECT aliases FROM clients WHERE slug='acme'").fetchone()[0]) == ["Acme Corp"]
+
+
+def test_name_only_clients_resolve_through_the_cli_and_list_filter(cli):
+    (cli.root / "knowledge/accounts.md").write_text(THREE_COL)
+    cli.repo.commit_all("index")
+    (cli.root / "pendencias.md").write_text(
+        "## Minhas (Fulano)\n- [ ] #1 2026-11-02 (A) | Umbrella Corp | Call them | —\n")
+    (cli.root / "links-seed.txt").unlink()
+    assert cli("migrate", "--date", "2026-11-23")[0] == 0
+    code, out, _ = cli("client", "umbrella corp")
+    assert code == 0 and out["client"]["slug"] == "umbrella-corp" and out["client"]["exists"] is True
+    assert [i["id"] for i in out["pending"]] == [1]
+    code, out, _ = cli("list", "--client", "umbrella-corp")
+    assert [i["id"] for s in out["sections"] for i in s["items"]] == [1]
+    code, out, _ = cli("client", "Initech")
+    assert out["client"]["slug"] == "initech"
+    assert cli("client", "umbrella corp", "--md")[1]["markdown"] == "# Umbrella Corp\n"
+
+
+def test_leak_patterns_include_name_only_clients(cli):
+    from seclib import config, leak
+    (cli.root / "knowledge/accounts.md").write_text(THREE_COL)
+    assert cli("migrate", "--date", "2026-11-23")[0] == 0
+    ctx = config.load_context(str(cli.root))
+    assert any("Umbrella Corp" in p or "umbrella" in p.lower() for p in leak.personal_patterns(ctx))
