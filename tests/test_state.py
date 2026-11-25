@@ -27,7 +27,7 @@ def test_save_load_roundtrip_one_row_per_key(tmp_path):
     with db.write(root) as conn:
         st.save_state(conn, data)
     with contextlib.closing(db.connect(root)) as conn:
-        assert [r[0] for r in conn.execute("SELECT key FROM state ORDER BY key")] == ["extra", "gdoc", "slack", "version"]
+        assert [r[0] for r in conn.execute("SELECT key FROM state ORDER BY key")] == ["extra", "gdoc", "installed_at", "slack", "version"]
         assert st.load_state(conn, CFG) == data
     assert "INSERT INTO state VALUES('version','1');" in (root / "sec.sql").read_text(encoding="utf-8")
 
