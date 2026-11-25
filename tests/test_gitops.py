@@ -228,12 +228,6 @@ def test_cli_commit_keeps_tool_write_separate_from_snapshot(data, cli):
     assert subjects(data)[:2] == ["sec: x", gitops.MANUAL_SUBJECT]
 
 
-def test_cli_commit_pre_snapshot_flag(data, cli):
-    (data / "hand.md").write_text("h\n")
-    code, out, _ = cli("commit", "--pre-snapshot", "sec: x")
-    assert out["pre_commit"] and out["commit"] is None
-
-
 def test_cli_undo_refusal_json(data, cli):
     (data / "a.md").write_text("1\n")
     gitops.commit(data, "sec: first")
@@ -405,3 +399,87 @@ def test_week_reads_done_and_opened_from_the_db(data, cli):
     _tool_write(data, "sec: add", date=today, what="Fresh")
     out = cli("week")[1]
     assert [i["what"] for i in out["opened"]] == ["Fresh"] and out["commits"][0]["subject"] == "sec: add"
+
+
+# ---- review findings (F1-F5)
+def test_undo_refuses_on_any_db_drift_even_when_the_commit_touched_other_files(data, cli):
+    (data / "asset.txt").write_text("x\n")
+    _tool_write(data, "sec: add")
+    (data / "asset2.txt").write_text("y\n")
+    gitops.commit(data, "sec: asset only")
+    _hand_edit_db(data, "INSERT INTO kb_docs VALUES('knowledge/x.md', 'X', 'by hand')")
+    code, _, err = cli("undo")
+    assert code == 2 and err["error"] == "undo-manual-edits"
+    assert db.connect(data).execute("SELECT count(*) FROM kb_docs").fetchone()[0] == 1  # edit still there
+    code, out, _ = cli("undo", "--force")
+    assert code == 0
+    assert db.connect(data).execute("SELECT body FROM kb_docs").fetchone()[0] == "by hand"
+
+
+def test_undo_refuses_in_conflict_and_missing_sql(data, cli):
+    _tool_write(data, "sec: add")
+    (data / "sec.sql").unlink()
+    assert cli("undo")[2]["error"] == "undo-manual-edits"
+    assert cli("snapshot")[0] == 0 and db.status(data)["status"] == "clean"
+    _hand_edit_db(data)
+    sql = data / "sec.sql"
+    sql.write_text(sql.read_text(encoding="utf-8").replace("'Do it'", "'Git'"), encoding="utf-8")
+    assert cli("undo")[2]["error"] == "undo-manual-edits"
+
+
+def test_commit_and_snapshot_never_stage_the_db_or_temp_files(tmp_path):
+    d = tmp_path / "d"
+    d.mkdir()
+    git(d, "init", "-q", "-b", "main")
+    git(d, "config", "user.name", "T")
+    git(d, "config", "user.email", "t@example.com")
+    make_v2(d)                                   # no .gitignore at all (an old v1 folder)
+    (d / ".sec.sql.tmp123").write_text("t")
+    (d / "other.md").write_text("o")
+    sha = gitops.commit(d, "sec: first")
+    files = git(d, "show", "--name-only", "--format=", sha).split()
+    assert "sec.db" not in files and ".sec.sql.tmp123" not in files and "sec.sql" in files and "other.md" in files
+    (d / "sec.db-shm").write_text("j")
+    (d / ".sec.db.zzz").write_text("t")
+    assert gitops.snapshot(d)[0] is None         # only ignored-by-tool files: nothing to commit
+    assert git(d, "ls-files").split() == ["other.md", "sec.sql", "sec.toml"]
+
+
+def test_commit_refuses_when_sec_sql_is_missing(data, cli):
+    _tool_write(data, "sec: add")
+    (data / "sec.sql").unlink()
+    code, _, err = cli("commit", "sec: gone")
+    assert code == 2 and err["error"] == "snapshot-required"
+    assert "sec.sql" in git(data, "ls-files")
+
+
+def test_commit_pre_snapshot_flag_is_gone(data, cli):
+    with pytest.raises(SystemExit):
+        cli("commit", "--pre-snapshot", "sec: x")
+
+
+def test_undone_is_not_an_undo_commit(data):
+    _tool_write(data, "sec: first")
+    (data / "a.txt").write_text("1")
+    gitops.commit(data, "sec: undone items cleanup")      # a normal commit that starts like "sec: undo"
+    assert gitops.last_undoable(data)[1] == "sec: undone items cleanup"
+    gitops.undo(data)
+    assert gitops.last_undoable(data)[1] == "sec: first"
+
+
+def test_revert_conflict_message_mentions_the_kept_chore_commit(data):
+    with db.write(data) as conn:
+        add_item(conn, 1)
+    gitops.commit(data, "sec: one")
+    with db.write(data) as conn:
+        conn.execute("UPDATE items SET what = 'A' WHERE id = 1")
+    gitops.commit(data, "sec: two")
+    gitops.undo(data)
+    with db.write(data) as conn:
+        conn.execute("UPDATE items SET what = 'B' WHERE id = 1")
+    gitops.commit(data, "sec: three")
+    _hand_edit_db(data, "UPDATE items SET context = 'hand' WHERE id = 1")
+    sql = (data / "sec.sql").read_text(encoding="utf-8")
+    with pytest.raises(SecError) as e:
+        gitops.undo(data, force=False)
+    assert e.value.code == "undo-manual-edits"

@@ -150,7 +150,7 @@ def test_lossy_data_stops_the_upgrade_before_any_write(data, cli):
     gitops.commit_manual(data)
     before = snapshot(data)
     code, _, err = cli("upgrade")
-    assert code == 1 and err["error"] == "migrate-lossy" and snapshot(data) == before
+    assert code == 1 and err["error"] == "migrate-check-failed" and snapshot(data) == before
 
 
 def test_upgrade_leaves_assets_and_seed_alone(data, cli):
@@ -161,3 +161,45 @@ def test_upgrade_leaves_assets_and_seed_alone(data, cli):
     cli("upgrade")
     assert (data / "knowledge/clients/assets/shot.png").read_bytes() == b"png"
     assert (data / "links-seed.txt").exists()
+
+
+def test_upgrade_ignores_the_database_files(data, cli):
+    (data / ".gitignore").write_text("state/tmp/\n")      # a v1 ignore file without sec.db
+    gitops.commit_manual(data)
+    cli("upgrade")
+    ignore = (data / ".gitignore").read_text().splitlines()
+    assert "state/tmp/" in ignore and {"sec.db", "sec.db-journal", ".sec.db.*", ".sec.sql.*"} <= set(ignore)
+    assert "sec.db" not in gitops._git(data, "ls-files").stdout.split()
+    assert gitops._git(data, "status", "--porcelain").stdout == ""
+
+
+def test_upgrade_creates_the_ignore_file_when_missing(data, cli):
+    (data / ".gitignore").unlink()
+    gitops.commit_manual(data)
+    cli("upgrade")
+    assert "sec.db" in (data / ".gitignore").read_text().splitlines()
+    assert "sec.db" not in gitops._git(data, "ls-files").stdout.split()
+
+
+def test_failed_commit_rolls_everything_back(data, monkeypatch):
+    before, h = snapshot(data), head(data)
+
+    def boom(*a, **k):
+        raise gitops.GitOpsError("hook said no")
+    monkeypatch.setattr(gitops, "commit", boom)
+    with pytest.raises(gitops.GitOpsError):
+        upgrade.apply(data)
+    assert snapshot(data) == before and head(data) == h
+    assert not (data / "sec.sql").exists() and not (data / "sec.db").exists()
+    assert gitops._git(data, "status", "--porcelain").stdout == ""
+    assert gitops._git(data, "diff", "--cached", "--name-only").stdout == ""
+
+
+def test_git_ignored_source_stops_the_upgrade(data, cli):
+    (data / ".gitignore").write_text("knowledge/clients/globex.md\n")
+    gitops._git(data, "rm", "-q", "--cached", "knowledge/clients/globex.md")
+    gitops._git(data, "add", ".gitignore")
+    gitops._git(data, "commit", "-qm", "ignore globex")
+    before = snapshot(data)
+    code, _, err = cli("upgrade")
+    assert code == 1 and err["error"] == "migrate-ignored-source" and snapshot(data) == before
