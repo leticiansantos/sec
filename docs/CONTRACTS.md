@@ -141,7 +141,7 @@ Same subcommands and JSON as v1 §3.5 and §5.1. What changes:
 - `--update`: unchanged flow (`upgrade --dry-run` → confirm → `upgrade`). Shows `summary` counts with the stat diff.
 - `templates/gitignore-data` adds `sec.db`, `sec.db-journal`, `sec.db-wal`, `sec.db-shm`. `sec.sql` stays tracked.
 - `templates/pendencias.md`, `templates/accounts.md`, `templates/client.md` are deleted (the default client layout lives in `clients.py`, §4.4).
-- `templates/settings.local.json.tmpl` adds deny `Edit(/{{DATA_DIR}}/sec.sql)`, `Write(/{{DATA_DIR}}/sec.sql)`, `Edit(/{{DATA_DIR}}/sec.db)`, `Write(/{{DATA_DIR}}/sec.db)`. `sqlite3` reads are not denied (the person and other assistants may query `sec.db`).
+- `templates/settings.local.json.tmpl` adds deny `Edit(/{{DATA_DIR}}/sec.sql)` and `Edit(/{{DATA_DIR}}/sec.db)`. No `Write(...)` rules: an `Edit(...)` rule also denies the Write tool, and `Write(...)` rules are not matched (spike in `tests/test_settings.py`). `sqlite3` reads are not denied (the person and other assistants may query `sec.db`).
 - After `upgrade` or `migrate`, `install.sh` greps `<data>/CLAUDE.md` and `<data>/CLAUDE.local.md` (read-only) for the removed paths (`pendencias.md`, `knowledge/`) and prints a warning with the lines found and the replacement (`sec.py kb show <path>`, `sec.py client <name> --md`, `sec.py list --all`). It never edits those files.
 - `selftest` (7b) runs on a throw-away branch as v1 and ends with `db rebuild` so `sec.db` matches the branch you return to.
 
