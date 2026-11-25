@@ -14,7 +14,7 @@ REPO = Path(__file__).resolve().parent.parent
 EXAMPLE = REPO / "templates" / "sec.toml.example"
 
 MINIMAL = """\
-schema = 1
+schema = 2
 [user]
 name = "Ana Exemplo"
 slack_user = "UEXAMPLE01"
@@ -133,7 +133,7 @@ def problems_for(text: str, tmp_path) -> list[str]:
 
 
 @pytest.mark.parametrize("old,new,needle", [
-    ("schema = 1", 'schema = "1"', "schema"),
+    ("schema = 2", 'schema = "2"', "schema"),
     ('slack_user = "UEXAMPLE01"', 'slack_user = "xexample01"', "user.slack_user"),
     ('self_dm_channel = "DEXAMPLE01"', 'self_dm_channel = "UEXAMPLE01"', "slack.self_dm_channel"),
     ('name = "Ana Exemplo"', 'name = ""', "user.name"),
@@ -151,29 +151,29 @@ def test_invalid_values(tmp_path, old, new, needle):
 
 
 def test_old_schema_needs_upgrade(tmp_path):
-    d = make_dir(tmp_path, MINIMAL.replace("schema = 1", "schema = 0") + "[bogus]\nx = 1\n")
+    d = make_dir(tmp_path, MINIMAL.replace("schema = 2", "schema = 0") + "[bogus]\nx = 1\n")
     with pytest.raises(SecError) as e:
         config.load_config(d)
     assert e.value.code == "upgrade-required"        # before any config-invalid problem
-    assert e.value.details == {"from": 0, "to": 1}
+    assert e.value.details == {"from": 0, "to": 2}
 
 
 def test_newer_schema_means_tool_too_old(tmp_path):
-    d = make_dir(tmp_path, MINIMAL.replace("schema = 1", "schema = 7"))
+    d = make_dir(tmp_path, MINIMAL.replace("schema = 2", "schema = 7"))
     with pytest.raises(SecError) as e:
         config.load_config(d)
     assert e.value.code == "tool-too-old"
-    assert e.value.details == {"found": 7, "supported": 1}
+    assert e.value.details == {"found": 7, "supported": 2}
 
 
 def test_cli_config_check_reports_schema_errors(tmp_path, run_sec):
-    d = make_dir(tmp_path, MINIMAL.replace("schema = 1", "schema = 0"))
+    d = make_dir(tmp_path, MINIMAL.replace("schema = 2", "schema = 0"))
     r = run_sec("--data", str(d), "config", "check")
     assert r.returncode == 2 and json.loads(r.stderr)["error"] == "upgrade-required"
 
 
 def test_missing_required(tmp_path):
-    ps = problems_for("schema = 1\n", tmp_path)
+    ps = problems_for("schema = 2\n", tmp_path)
     for key in ("user.name", "user.slack_user", "slack.self_dm_channel"):
         assert any(p.startswith(key) for p in ps)
 
@@ -209,7 +209,7 @@ def test_invalid_toml_and_missing_file(tmp_path):
 
 
 def test_wrong_shapes_do_not_crash(tmp_path):
-    ps = problems_for('schema = 1\nuser = "x"\nslack = 3\npartners = "p"\npaths = []\n', tmp_path)
+    ps = problems_for('schema = 2\nuser = "x"\nslack = 3\npartners = "p"\npaths = []\n', tmp_path)
     assert any(p.startswith("user:") for p in ps)
     assert any(p.startswith("partners:") for p in ps)
 

@@ -1,6 +1,6 @@
-# sec.toml (schema 1). Copy to the root of your data folder and edit.
+# sec.toml (schema 2). Copy to the root of your data folder and edit.
 # Values below are synthetic examples.
-schema = 1
+schema = 2
 
 [user]
 name = "Ana Exemplo"
