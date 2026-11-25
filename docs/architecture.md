@@ -222,5 +222,5 @@ Contrato exato (DDL, formato do dump, comandos, JSON): [`CONTRACTS.md`](CONTRACT
 
 ### Riscos novos
 - **R-S1 Perda na migração:** coberto pela trava de renderização (D4) e pelos casos adversariais de CONTRACTS §5.
-- **R-S2 Outras sessões que liam os `.md`:** instruções fora do `/sec` (por exemplo um `CLAUDE.md` da pasta de dados que manda ler `knowledge/*.md`) deixam de achar os arquivos depois da migração. O `install.sh --update` avisa, e o README mostra como trocar a leitura por `sec.py kb show` / `client --md`.
+- **R-S2 Outras sessões que liam os `.md`:** instruções fora do `/sec` (por exemplo um `CLAUDE.md` da pasta de dados que manda ler `knowledge/*.md`) deixam de achar os arquivos depois da migração. O `install.sh --update` avisa, e o README mostra como trocar a leitura por `sec.py kb show` / `client --md`. **Decidido com a usuária (2026-11-25):** a ferramenta só avisa (somente leitura) e nunca edita o `CLAUDE.md`; `client <name> --md` imprime na saída e não grava arquivo.
 - **R-S3 Edição à mão:** fica menos cômoda (`sqlite3` em vez de um editor de texto). Continua possível e é commitada à parte (D3).
