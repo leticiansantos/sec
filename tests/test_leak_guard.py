@@ -357,6 +357,21 @@ def test_pre_commit_uses_personal_values_from_data(hooked, tmp_path, monkeypatch
     assert r.returncode != 0 and "personal-value" in r.stderr and CLIENT not in r.stderr
 
 
+def test_pre_commit_on_a_schema_1_md_folder_catches_a_planted_client(hooked, md_data_dir, monkeypatch):
+    """The shared hook runs this code against a real folder that is still schema 1 (not yet upgraded)."""
+    planted = "Quark" + "Dynamics"
+    (md_data_dir / "knowledge" / "clients" / "quark.md").write_text(f"# {planted}\n\nAliases: Qd\n")
+    toml = (md_data_dir / "sec.toml").read_text()
+    assert "schema = 1" in toml
+    monkeypatch.setenv("SEC_DATA_DIR", str(md_data_dir))
+    hooked.write("docs/a.md", f"call with {planted}\n")
+    r = commit(hooked)
+    assert r.returncode != 0 and "personal-value" in r.stderr and planted not in r.stderr
+    assert "schema mismatch" in r.stderr and "upgrade-required" not in r.stderr
+    hooked.write("docs/a.md", "fine\n")
+    assert commit(hooked).returncode == 0                           # clean commits are not blocked
+
+
 def test_pre_commit_fails_closed_on_broken_config(hooked, tmp_path, monkeypatch):
     bad = tmp_path / "bad"
     bad.mkdir()
