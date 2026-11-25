@@ -124,6 +124,8 @@ def cli_data(data_dir):
     db = pytest.importorskip("seclib.db")
     if not hasattr(db, "init") or not (data_dir / "sec.toml").exists():
         pytest.skip("db.init or fixture data folder not available yet")
+    toml = data_dir / "sec.toml"  # the shared fixture may still be schema 1 (owned by T10)
+    toml.write_text(toml.read_text(encoding="utf-8").replace("schema = 1", "schema = 2"), encoding="utf-8")
     db.init(data_dir)
     with db.write(data_dir) as c:
         kb.put(c, "people", "# People\nAna Exemplo\n")
