@@ -30,7 +30,7 @@ P_DM = "D" + "QAZ9X7K1Z"
 P_USER = "U" + "QAZ9X7K1Y"
 P_DOC = "".join(["1QazWsxEdc", "RfvTgbYhnU", "jmIkoLp012", "3456789_-a", "bXyZ"])  # built at run time
 
-PERSONAL_TOML = f"""schema = 1
+PERSONAL_TOML = f"""schema = 2
 
 [user]
 name = "{P_NAME}"
@@ -57,9 +57,7 @@ def sh(cwd: Path, *args: str, env=None, check=False, stdin=None) -> subprocess.C
 @pytest.fixture
 def world(tmp_path):
     """(repo, data_dir, env): a guarded code repo and a personal data folder."""
-    data = make_data_dir(tmp_path / "d", toml=PERSONAL_TOML)
-    (data / "knowledge" / "accounts.md").write_text(f"# Accounts\n\n## {P_CLIENT}\nAliases: qhold\n")
-    (data / "knowledge" / "clients" / "quimera.md").write_text(f"# {P_CLIENT}\nAliases: qhold\n")
+    data = make_data_dir(tmp_path / "d", toml=PERSONAL_TOML, clients=((P_CLIENT, ("qhold",)),))
     repo = tmp_path / "repo"
     repo.mkdir()
     for part in ("hooks", "skill"):
