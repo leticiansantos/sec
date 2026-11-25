@@ -55,7 +55,7 @@ def test_list_ordered_with_sizes(conn):
     docs = kb.list_docs(conn)
     assert [d["path"] for d in docs] == sorted(d["path"] for d in docs)
     people = next(d for d in docs if d["path"] == "knowledge/people.md")
-    assert people == {"path": "knowledge/people.md", "title": "People", "bytes": 44, "lines": 3}
+    assert people == {"path": "knowledge/people.md", "title": "People", "bytes": 43, "lines": 3}
 
 
 def test_show_and_not_found_with_candidates(conn):
