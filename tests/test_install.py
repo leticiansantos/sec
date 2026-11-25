@@ -530,7 +530,7 @@ def make_v1_folder(data: Path, code: Path) -> None:
     (data / "knowledge" / "clients").mkdir(parents=True)
     (data / "knowledge" / "accounts.md").write_text(
         "# Accounts\n\n| Account | Slug | Aliases | File |\n|---|---|---|---|\n"
-        "| Acme | acme | Acme Corp | clients/acme.md |\n")
+        "| Acme | acme | Acme Corp | knowledge/clients/acme.md |\n")
     (data / "knowledge" / "clients" / "acme.md").write_text(CLIENT_MD)
     (data / "knowledge" / "people.md").write_text("# People\n\nAna works with Fulano.\n")
     (data / "CLAUDE.md").write_text("Read pendencias.md and knowledge/people.md first.\n")
@@ -558,6 +558,30 @@ def test_update_moves_md_data_to_sqlite_and_warns_about_old_paths(layout):
     assert again.returncode == 0 and "already at version" in again.stdout and git(data, "status", "--porcelain") == ""
 
 
+def test_update_ignores_sec_db_in_an_old_gitignore(layout):
+    data, code = layout
+    real_install(layout)
+    make_v1_folder(data, code)
+    gi = data / ".gitignore"
+    gi.write_text("\n".join(x for x in gi.read_text().splitlines() if "sec.db" not in x and "sec.sql" not in x) + "\n")
+    git(data, "commit", "-qam", "v1 gitignore")
+    r = install(code, "--update", "--yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    tracked = git(data, "ls-files").splitlines()
+    assert "sec.sql" in tracked and not [n for n in tracked if n.startswith("sec.db")]
+    assert subprocess.run(["git", "-C", str(data), "check-ignore", "-q", "sec.db"]).returncode == 0
+    assert git(data, "status", "--porcelain") == ""
+    assert install(code, "--check").returncode == 0
+
+
+def test_plain_install_on_a_schema_1_folder_points_to_update(layout):
+    data, code = layout
+    real_install(layout)
+    make_v1_folder(data, code)
+    r = install(code, "--skip-tests", "--yes", *PERSON)
+    assert r.returncode == 2 and "--update" in r.stderr and "Traceback" not in r.stderr, r.stderr
+
+
 def test_update_dry_preview_shows_counts_and_can_be_declined(layout):
     data, code = layout
     real_install(layout)
@@ -573,7 +597,7 @@ def test_adopt_imports_clients_and_knowledge_too(layout):
     (data / "knowledge" / "clients").mkdir(parents=True)
     (data / "knowledge" / "accounts.md").write_text(
         "# Accounts\n\n| Account | Slug | Aliases | File |\n|---|---|---|---|\n"
-        "| Acme | acme | Acme Corp | clients/acme.md |\n")
+        "| Acme | acme | Acme Corp | knowledge/clients/acme.md |\n")
     (data / "knowledge" / "clients" / "acme.md").write_text(CLIENT_MD)
     r = install(code, "--skip-tests", "--yes", "--adopt", *PERSON)
     assert r.returncode == 0, r.stdout + r.stderr
