@@ -1,9 +1,10 @@
 """``sec.py upgrade``: move the data folder's format to this tool's ``TOOL_SCHEMA``.
 
 Format changes are registered as ``MIGRATIONS[n]``: a function
-``fn(read) -> {relative_path: new_text}`` (``read(rel)`` returns the file's current
-text, including earlier steps of the same upgrade) that takes schema ``n`` to
-``n + 1`` (it does not touch ``sec.toml``'s ``schema`` line; this module does).
+``fn(data_dir, read) -> {relative_path: new_text | None}`` (``read(rel)`` returns the file's
+current text, including earlier steps of the same upgrade; ``None`` means "delete this file")
+that takes schema ``n`` to ``n + 1`` (it does not touch ``sec.toml``'s ``schema`` line; this
+module does). Step 1→2 moves every Markdown file into ``sec.db`` / ``sec.sql``.
 ``upgrade --dry-run`` previews the diff and writes nothing. A real run
 commits hand edits separately, writes, then commits ``sec: upgrade schema N→M``
 through gitops, so ``undo`` reverts it. Reads ``sec.toml`` raw: an older
@@ -11,6 +12,7 @@ schema must not stop the upgrade itself. Stdlib only.
 """
 from __future__ import annotations
 
+import contextlib
 import difflib
 import os
 import re
@@ -20,11 +22,12 @@ from pathlib import Path
 from typing import Callable
 
 from . import EXIT_OK, SecError, emit
-from . import config, gitops
+from . import config, db, gitops
 from .pending import read_exact
 
-TOOL_SCHEMA = 1
-MIGRATIONS: dict[int, Callable[[Callable[[str], str]], dict[str, str]]] = {}
+TOOL_SCHEMA = 2
+MIGRATIONS: dict[int, Callable[[Path, Callable[[str], str]], dict[str, str | None]]] = {}
+REPORTS: dict[int, dict] = {}  # step -> summary of the last plan (read by ``apply``)
 _SCHEMA_LINE = re.compile(r"^(schema\s*=\s*)\d+(\s*(#.*)?)$", re.M)
 
 
@@ -40,24 +43,28 @@ def read_schema(data_dir: Path) -> int:
     return value
 
 
-def plan(data_dir: Path, current: int | None = None, target: int | None = None) -> dict[str, tuple[str, str]]:
-    """``{relpath: (old_text, new_text)}`` for every file the upgrade changes."""
+def plan(data_dir: Path, current: int | None = None,
+         target: int | None = None) -> dict[str, tuple[str, str | None]]:
+    """``{relpath: (old_text, new_text)}`` for every file the upgrade changes (new ``None`` = delete)."""
     current = read_schema(data_dir) if current is None else current
     target = TOOL_SCHEMA if target is None else target
     if current > target:
         raise SecError("tool-too-old", f"data format {current} is newer than this tool ({target}); update the tool")
-    changes: dict[str, tuple[str, str]] = {}
+    changes: dict[str, tuple[str, str | None]] = {}
 
     def text_of(rel: str) -> str:
         if rel in changes:
-            return changes[rel][1]
+            new = changes[rel][1]
+            if new is None:
+                raise SecError("no-migration", f"{rel} was deleted by an earlier step")
+            return new
         return read_exact(data_dir / rel)
 
     for step in range(current, target):
         migrate = MIGRATIONS.get(step)
         if migrate is None:
             raise SecError("no-migration", f"no migration registered from schema {step} to {step + 1}")
-        for rel, new in migrate(text_of).items():
+        for rel, new in migrate(data_dir, text_of).items():
             if Path(rel).is_absolute() or ".." in Path(rel).parts:
                 raise SecError("no-migration", f"migration {step} returned an unsafe path")
             old = changes[rel][0] if rel in changes else (
@@ -74,9 +81,42 @@ def plan(data_dir: Path, current: int | None = None, target: int | None = None) 
 
 
 def diff_of(changes) -> str:
-    return "".join(
-        "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True), f"a/{rel}", f"b/{rel}"))
-        for rel, (old, new) in sorted(changes.items()))
+    """Unified diff for edited files; one stat line for created and deleted ones."""
+    out = []
+    for rel, (old, new) in sorted(changes.items()):
+        if new is None:
+            out.append(f"{rel}: deleted ({len(old.splitlines())} lines)\n")
+        elif not old:
+            out.append(f"{rel}: created ({len(new.splitlines())} lines)\n")
+        else:
+            out.append("".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
+                                                    f"a/{rel}", f"b/{rel}")))
+    return "".join(out)
+
+
+def _step_1_to_2(data_dir: Path, read) -> dict[str, str | None]:
+    """Markdown → SQLite: the dump becomes ``sec.sql``; the imported md files are deleted."""
+    import tomllib as _toml  # noqa: PLC0415
+
+    from . import migrate, pending  # noqa: PLC0415
+
+    raw = _toml.loads(read(config.CONFIG_NAME))
+    cfg = config.apply_defaults(raw)
+    cfg["schema"] = config.SCHEMA  # validated as the target format; the file is bumped by ``plan``
+    problems = config.validate(cfg)
+    if problems:
+        raise SecError("config-invalid", f"{config.CONFIG_NAME} has problems", problems=problems)
+    today = pending._today(cfg)
+    pairs = migrate.seed_pairs(data_dir)
+    mem, report = migrate.import_markdown(data_dir, cfg, today=today, pairs=pairs,
+                                          legacy_date=today, legacy_origin="A")
+    with contextlib.closing(mem):
+        text = db.dump(mem)
+    REPORTS[1] = report
+    return {db.SQL_NAME: text, **{rel: None for rel in report["sources"]}}
+
+
+MIGRATIONS[1] = _step_1_to_2
 
 
 def _write_atomic(path: Path, text: str):
@@ -92,29 +132,57 @@ def _write_atomic(path: Path, text: str):
         raise
 
 
+def _restore(data_dir: Path, changes, existed: dict[str, bool], had_db: bool) -> None:
+    """Undo a half-done write: put back every file, drop what did not exist before."""
+    for rel, (old, _new) in changes.items():
+        if existed[rel]:
+            _write_atomic(data_dir / rel, old)
+        else:
+            (data_dir / rel).unlink(missing_ok=True)
+    if not had_db:
+        db._remove_db_files(data_dir / db.DB_NAME)
+
+
 def apply(data_dir: Path, dry_run: bool = False) -> dict:
-    """Run the upgrade. Returns ``{"from", "to", "diff", "commit"}``."""
+    """Run the upgrade. Returns ``{"from", "to", "diff", "commit", "summary"}``."""
     data_dir = gitops.check_data_dir(data_dir)
     current = read_schema(data_dir)
+    REPORTS.pop(1, None)
     changes = plan(data_dir, current)
     result = {"from": current, "to": TOOL_SCHEMA, "diff": diff_of(changes), "commit": None}
+    if current < 2 <= TOOL_SCHEMA:
+        result["summary"] = REPORTS.get(1)
     if dry_run or not changes:
         return result
     gitops.commit_manual(data_dir)
-    written = []
+    existed = {rel: (data_dir / rel).exists() for rel in changes}
+    had_db = (data_dir / db.DB_NAME).exists()
     try:
         for rel, (old, new) in changes.items():
-            _write_atomic(data_dir / rel, new)
-            written.append(rel)
+            if new is None:
+                (data_dir / rel).unlink(missing_ok=True)
+            else:
+                _write_atomic(data_dir / rel, new)
+        if db.SQL_NAME in changes:
+            db.rebuild(data_dir)
     except BaseException:
-        for rel in written:  # put back what was already replaced
-            old = changes[rel][0]
-            if old or (data_dir / rel).exists():
-                _write_atomic(data_dir / rel, old)
+        _restore(data_dir, changes, existed, had_db)
         raise
+    paths = sorted(changes)
     result["commit"] = gitops.commit(data_dir, f"sec: upgrade schema {current}→{TOOL_SCHEMA}",
-                                     paths=sorted(changes))
+                                     paths=paths)
+    migrate_cleanup(data_dir, changes)
     return result
+
+
+def migrate_cleanup(data_dir: Path, changes) -> None:
+    """Remove folders left empty by deleted files (git does not track them)."""
+    for rel, (_, new) in changes.items():
+        if new is None:
+            parent = (data_dir / rel).parent
+            while parent != data_dir and parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+                parent = parent.parent
 
 
 def _cmd_upgrade(args) -> int:
