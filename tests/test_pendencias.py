@@ -188,3 +188,9 @@ def test_old_schema_requires_upgrade(tmp_path, run_sec):
     (root / "sec.toml").write_text((root / "sec.toml").read_text().replace("schema = 2", "schema = 1"))
     r = run_sec("--data", str(root), "list")
     assert r.returncode == 2 and json.loads(r.stderr)["error"] == "upgrade-required"
+
+
+@pytest.mark.parametrize("ch", ["\x85", " ", " ", "\x9f"])
+def test_c1_and_line_separators_are_refused(ch):
+    with pytest.raises(SecError):
+        P._validate_fields(what=f"a{ch}b")

@@ -363,3 +363,77 @@ def test_index_row_without_file_reads_as_not_existing(cli, folder):
     got = out(cli("client", "stub co"))
     assert got["client"]["exists"] is False and got["sections"] == []
     assert out(cli("client", "stub co", "--md"))["markdown"] == "# Stub Co\n"
+
+
+# ---- review fixes
+def _set_preamble(folder, slug, text):
+    with db.write(folder) as c:
+        c.execute("UPDATE clients SET preamble=? WHERE slug=?", (text, slug))
+
+
+def test_client_alias_appends_to_the_files_own_aliases_line(folder, cli):
+    _set_preamble(folder, "acme", "Aliases: Acme Corp, ACM, Only In File\nOther prose")
+    cli("client-alias", "Acme", "--add", "Acme BR")
+    with contextlib.closing(db.connect(folder)) as c:
+        pre = c.execute("SELECT preamble FROM clients WHERE slug='acme'").fetchone()[0]
+    assert pre == "Aliases: Acme Corp, ACM, Only In File, Acme BR\nOther prose"
+
+
+def test_client_alias_without_an_aliases_line_changes_only_the_index(folder, cli):
+    _set_preamble(folder, "globex", "Some prose")
+    cli("client-alias", "Globex", "--add", "GLX")
+    with contextlib.closing(db.connect(folder)) as c:
+        assert c.execute("SELECT preamble, aliases FROM clients WHERE slug='globex'").fetchone() == ("Some prose", '["GLX"]')
+
+
+@pytest.mark.parametrize("bad", ["a,b", "a;b", "!!!", "x y", "x\x85y"])
+def test_alias_validation(folder, cli, bad):
+    assert err(cli("client-alias", "Globex", "--add", bad, ok=False))["error"] == "invalid-field"
+    assert err(cli("client-new", "Initech", "--alias", bad, ok=False))["error"] == "invalid-field"
+
+
+def test_client_new_refuses_repeated_aliases(folder, cli):
+    r = cli("client-new", "Initech", "--alias", "Init", "--alias", "INIT", ok=False)
+    assert err(r)["error"] == "invalid-field"
+
+
+def test_client_section_refuses_headings_and_returns_the_stored_title(folder, cli):
+    bad = _tmp_file(folder, "text\n## People\nmore\n")
+    assert err(cli("client-section", "Acme", "--title", "Notes", "--from", bad, ok=False))["error"] == "invalid-field"
+    ok = _tmp_file(folder, "fine\n### Sub heading is allowed\n", "ok.md")
+    cli("client-section", "Acme", "--title", "Architecture notes", "--from", ok)
+    got = out(cli("client-section", "Acme", "--title", "ARCHITECTURE notes", "--from", ok))
+    assert got["section"]["title"] == "Architecture notes" and got["created"] is False
+
+
+def test_client_log_checks_real_dates(folder, cli):
+    r = cli("client-log", "Acme", "--summary", "x", "--source", "chat", "--date", "2026-13-45", ok=False)
+    assert err(r)["error"] == "bad-date"
+
+
+def test_client_edit_refuses_empty_text(folder, cli):
+    cli("client-add", "Acme", "--kind", "stack", "--text", "Cloud: x")
+    r = cli("client-edit", "Acme", "--kind", "stack", "--id", "1", "--text", "  ", ok=False)
+    assert err(r)["error"] == "invalid-field"
+
+
+def test_people_cells_are_stripped(folder, cli):
+    got = out(cli("client-person", "Acme", "--name", "  Ana Exemplo  ", "--role", " Lead "))
+    assert got["person"]["cells"][:2] == ["Ana Exemplo", "Lead"]
+
+
+def test_text_section_named_like_a_kind_is_never_duplicated(folder, cli):
+    with db.write(folder) as c:
+        c.execute("DELETE FROM client_sections WHERE client='acme' AND kind IN ('log', 'stack', 'people')")
+        c.execute("INSERT INTO client_sections(client, pos, kind, title, intro) VALUES('acme', 9, 'text', 'Log', 'free')")
+        c.execute("INSERT INTO client_sections(client, pos, kind, title, intro) VALUES('acme', 10, 'text', 'People notes', 'x')")
+        c.execute("INSERT INTO client_sections(client, pos, kind, title, intro) VALUES('acme', 11, 'text', 'Stack', 'x')")
+    before = sql(folder)
+    for argv in (("client-log", "Acme", "--summary", "s", "--source", "chat"),
+                 ("client-add", "Acme", "--kind", "stack", "--text", "x"),
+                 ("client-person", "Acme", "--name", "Ana Exemplo")):
+        e = err(cli(*argv, ok=False))
+        assert e["error"] == "section-is-text" and e["details"]["title"] in ("Log", "Stack", "People notes")
+    assert sql(folder) == before
+    # a client with a real section of that kind is unaffected
+    cli("client-log", "Globex", "--summary", "s", "--source", "chat")

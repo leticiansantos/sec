@@ -28,8 +28,8 @@ DEFAULT_SECTIONS = (  # (kind, title, people columns)
     ("log", "Log", None),
 )
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
-_BODY_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")  # all but \t and \n
+_CONTROL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")  # C0, DEL, C1, line/paragraph separators
+_BODY_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")  # all but \t and \n
 _MAX_SECTION = 64 * 1024
 
 
@@ -115,6 +115,16 @@ def _one_line(**fields: str | None) -> None:
             raise SecError("invalid-field", f"field '{key}' contains a control character or newline")
 
 
+def _check_alias(alias: str) -> str:
+    alias = alias.strip()
+    _one_line(alias=alias)
+    if not slugify(alias):
+        raise SecError("invalid-field", "alias has no letters or digits")
+    if "," in alias or ";" in alias:
+        raise SecError("invalid-field", "alias cannot contain ',' or ';'")
+    return alias
+
+
 def _cell(key: str, value: str) -> None:
     _one_line(**{key: value})
     if "|" in value:
@@ -128,7 +138,9 @@ def create_client(conn: sqlite3.Connection, name: str, aliases=()) -> str:
     slug = slugify(name)
     if not slug:
         raise SecError("invalid-name", "client name has no letters or digits")
-    aliases = list(dict.fromkeys(a.strip() for a in aliases if a.strip()))
+    aliases = [_check_alias(a) for a in aliases if a.strip()]
+    if len({_fold(a) for a in aliases}) != len(aliases):
+        raise SecError("invalid-field", "aliases repeat (ignoring case and accents)")
     rows = load_rows(conn)
     for want in (name, slug, *aliases):
         hit = find_all(want, rows)
@@ -150,6 +162,10 @@ def _ensure_section(conn: sqlite3.Connection, slug: str, kind: str) -> None:
         return
     pos = conn.execute("SELECT coalesce(max(pos),0)+1 FROM client_sections WHERE client=?",
                        (slug,)).fetchone()[0]
+    for t, in conn.execute("SELECT title FROM client_sections WHERE client=? AND kind='text' ORDER BY pos", (slug,)):
+        if section_kind(t) == kind:  # a free-text section already holds this kind: never add a twin
+            raise SecError("section-is-text", f"the '{t}' section is free text, so it cannot take {kind} rows",
+                           title=t, kind=kind)
     title, columns = next((t, c) for k, t, c in DEFAULT_SECTIONS if k == kind)
     conn.execute(
         "INSERT INTO client_sections(client, pos, kind, title, intro, columns) VALUES(?,?,?,?,?,?)",
@@ -300,10 +316,7 @@ def _cmd_new(args) -> int:
 
 def _cmd_alias(args) -> int:
     ctx = load_context(args.data)
-    alias = args.add.strip()
-    _one_line(alias=alias)
-    if not alias or not slugify(alias):
-        raise SecError("invalid-field", "alias has no letters or digits")
+    alias = _check_alias(args.add)
     with db.write(ctx.data_dir) as conn:
         row = resolve(conn, args.client)
         other = [r for r in find_all(alias, load_rows(conn)) if r["slug"] != row["slug"]]
@@ -314,10 +327,12 @@ def _cmd_alias(args) -> int:
         if _fold(alias) not in {_fold(a) for a in aliases}:
             aliases.append(alias)
             preamble = conn.execute("SELECT preamble FROM clients WHERE slug=?", (row["slug"],)).fetchone()[0]
-            lines, joined = preamble.split("\n"), ", ".join(aliases)
-            for n, line in enumerate(lines):
+            lines = preamble.split("\n")
+            for n, line in enumerate(lines):  # append to the file's own line; never rewrite it
                 if re.match(r"^Aliases[^:]*:", line):
-                    lines[n] = line.split(":", 1)[0] + ": " + joined
+                    head, value = line.split(":", 1)
+                    value = value.strip()
+                    lines[n] = f"{head}: " + (alias if value in ("", "—", "-") else f"{value}, {alias}")
                     break
             conn.execute("UPDATE clients SET aliases=?, preamble=? WHERE slug=?",
                          (db.canonical_json(aliases), "\n".join(lines), row["slug"]))
@@ -345,11 +360,11 @@ def _apply_cells(cells: list[str], columns: list[str], named: dict[str, str | No
     for key, value in named.items():
         if value is not None:
             _cell(key, value)
-            cells[_column_for(columns, key, exact=False)] = value
+            cells[_column_for(columns, key, exact=False)] = value.strip()
     for spec in specs:
         col, value = _split_cell(spec)
         _cell("cell", value)
-        cells[_column_for(columns, col, exact=True)] = value
+        cells[_column_for(columns, col, exact=True)] = value.strip()
 
 
 def _cmd_person(args) -> int:
@@ -391,8 +406,12 @@ def _cmd_log(args) -> int:
     if not args.summary.strip() or not args.source.strip():
         raise SecError("invalid-field", "summary and source cannot be empty")
     date = args.date or datetime.now(ZoneInfo(ctx.config["user"]["timezone"])).date().isoformat()
-    if not _DATE.match(date):
-        raise SecError("bad-date", f"expected YYYY-MM-DD, got {date!r}")
+    try:
+        if not _DATE.match(date):
+            raise ValueError(date)
+        datetime.strptime(date, "%Y-%m-%d")
+    except ValueError:
+        raise SecError("bad-date", f"expected a real date YYYY-MM-DD, got {date!r}") from None
     text = f"{args.summary} _(fonte: {args.source})_"
     with db.write(ctx.data_dir) as conn:
         row = resolve(conn, args.client)
@@ -431,6 +450,8 @@ def _cmd_edit(args) -> int:
         raise SecError("invalid-field", f"{args.kind} entries are edited with --text")
     if args.text is not None:
         _one_line(text=args.text)
+        if not args.text.strip():
+            raise SecError("invalid-field", "text cannot be empty")
     with db.write(ctx.data_dir) as conn:
         row = resolve(conn, args.client)
         before = _need(conn, args.kind, row["slug"], args.id)
@@ -497,6 +518,8 @@ def _cmd_section(args) -> int:
         raise SecError("invalid-field", "section body is not UTF-8") from exc
     if _BODY_CONTROL.search(body):
         raise SecError("invalid-field", "section body contains control characters")
+    if re.search(r"(?m)^#{1,2} ", body):
+        raise SecError("invalid-field", "section body cannot contain lines starting with '# ' or '## '")
     body = body.strip("\n")
     with db.write(ctx.data_dir) as conn:
         row = resolve(conn, args.client)
@@ -508,6 +531,8 @@ def _cmd_section(args) -> int:
             raise SecError("section-is-structured", f"'{title}' is a structured section", kind=hit[1])
         if hit:
             pos, created = hit[0], False
+            title = next(t for p_, _k, t in conn.execute(
+                "SELECT pos, kind, title FROM client_sections WHERE client=? AND pos=?", (slug, pos)))
             conn.execute("UPDATE client_sections SET intro=? WHERE client=? AND pos=?", (body, slug, pos))
         else:
             pos = conn.execute("SELECT coalesce(max(pos),0)+1 FROM client_sections WHERE client=?",
