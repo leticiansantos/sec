@@ -9,3 +9,5 @@ sec.db
 sec.db-journal
 sec.db-wal
 sec.db-shm
+.sec.db.*
+.sec.sql.*

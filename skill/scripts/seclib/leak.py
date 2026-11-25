@@ -8,7 +8,10 @@ Keeps personal data out of the code repository. Rules:
 3. Generic patterns: Slack IDs, e-mails outside example.com/.org, long
    Google Doc IDs.
 4. The person's own values, built at run time from the resolved data
-   folder and never stored: name, Slack IDs, doc id, partners, clients.
+   folder and never stored: name, Slack IDs, doc id, partners, clients
+   (read from ``sec.db``/``sec.sql``; md files only for an un-migrated folder).
+5. ``sec.db``, ``sec.sql`` and journals never enter the repo, except a
+   synthetic ``tests/fixtures/**/sec.sql``.
 
 A finding never carries a full sensitive value: ``excerpt`` is masked.
 There is no ignore option. Anything unexpected raises, which callers treat
@@ -16,7 +19,9 @@ as a failure (fail closed).
 """
 from __future__ import annotations
 
+import json
 import re
+import sqlite3
 import subprocess
 import sys
 import unicodedata
@@ -139,6 +144,34 @@ def _read_optional(path: Path) -> str | None:
                        exit_code=1, file=path.name) from exc
 
 
+def _db_client_names(data_dir: Path) -> list[str] | None:
+    """Client names, titles and aliases from ``sec.db`` / ``sec.sql`` (read mode, never writes).
+
+    ``None`` when the folder has neither file (an un-migrated folder: the caller
+    falls back to the md readers). A db that exists but cannot be read raises:
+    it must not silently weaken the rules.
+    """
+    from . import db  # noqa: PLC0415
+
+    if not (data_dir / db.DB_NAME).exists() and not (data_dir / db.SQL_NAME).exists():
+        return None
+    try:
+        conn = db.connect(data_dir)
+        try:
+            rows = conn.execute("SELECT name, title, aliases, preamble FROM clients").fetchall()
+        finally:
+            conn.close()
+        out: list[str] = []
+        for name, title, aliases, preamble in rows:
+            out += [name, title or "", *json.loads(aliases)]
+            out += _client_file_names(preamble or "")
+        return out
+    except (SecError, sqlite3.Error, ValueError, TypeError, OSError) as exc:
+        raise SecError("personal-source-unreadable",
+                       "cannot read sec.db/sec.sql for the personal-value rules",
+                       exit_code=1, file=db.DB_NAME) from exc
+
+
 def personal_patterns(ctx) -> list[str]:
     """The person's own values, built from ``ctx`` at call time.
 
@@ -157,15 +190,19 @@ def personal_patterns(ctx) -> list[str]:
             cfg["pending_doc"]["google_doc_id"]]
     for p in cfg["partners"]:
         raw += [p["key"], p["display"], *(t for t in p["display"].split() if len(t) >= 4)]
-    text = _read_optional(ctx.path("accounts"))
-    if text is not None:
-        raw += _accounts_names(text)
-    clients = ctx.path("clients")
-    if clients.is_dir():
-        for f in sorted(clients.glob("*.md")):
-            text = _read_optional(f)
-            if text is not None:
-                raw += _client_file_names(text)
+    db_names = _db_client_names(ctx.data_dir)
+    if db_names is not None:
+        raw += db_names
+    else:  # un-migrated folder: the v1 md files still protect it
+        text = _read_optional(ctx.path("accounts"))
+        if text is not None:
+            raw += _accounts_names(text)
+        clients = ctx.path("clients")
+        if clients.is_dir():
+            for f in sorted(clients.glob("*.md")):
+                text = _read_optional(f)
+                if text is not None:
+                    raw += _client_file_names(text)
     seen: dict[str, str] = {}
     for value in raw:
         value = value.strip()
@@ -251,10 +288,20 @@ def scan_text(path: str, text: str, personal: list[str] | None = None,
     return out
 
 
+def _is_data_file(path: str) -> bool:
+    """sec.db, sec.sql and their journals are the person's data; only synthetic fixtures may hold one."""
+    name = PurePosixPath(path).name.lower()
+    if not (name == "sec.sql" or name.startswith("sec.db")):
+        return False
+    return not (name == "sec.sql" and path.startswith("tests/fixtures/"))
+
+
 def _path_findings(path: str, shown: str, rx) -> list[Finding]:
     out: list[Finding] = []
     if not path_allowed(path):
         out.append(_finding(shown, 0, "path-not-allowed", path))
+    elif _is_data_file(path):
+        out.append(_finding(shown, 0, "data-file-not-allowed", path))
     if rx is not None:
         for m in rx.finditer(_fold(path)):
             out.append(_finding(shown, 0, "personal-value", m.group(0)))
